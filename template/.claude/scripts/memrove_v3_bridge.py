@@ -27,6 +27,52 @@ def working_directory(payload, harness):
     return Path(value).resolve()
 
 
+def project_dir(cwd, roots):
+    """The project a cwd belongs to, stable while the cwd moves inside it: the nearest ancestor (up to the root that holds it) with a .git,
+    else the first directory under that root, else the root itself."""
+    root = max((r for r in roots if cwd.is_relative_to(r)), key=lambda r: len(r.parts))
+    for d in (cwd, *cwd.parents):
+        if (d / '.git').exists():
+            return d
+        if d == root:
+            break
+    rel = cwd.relative_to(root).parts
+    return root / rel[0] if rel else root
+
+
+def _pin_text(path):
+    """The pinned project path; '' for a pin that is empty, not UTF-8 or lacks its closing newline (the newline is written last, so a cut pin never has it)."""
+    try:
+        text = path.read_text(encoding='utf-8')
+    except UnicodeDecodeError:
+        return ''
+    return text[:-1] if text.endswith('\n') and Path(text[:-1]).is_absolute() else ''
+
+
+def pinned_project(state, harness, session_id, project):
+    """One session id, one project key for its whole life: the first event's project is stored and every later event (from a worktree, a nested
+    .git, the root above) reuses it. First writer wins (os.link of a finished file, so a reader never sees a half-written one). A session
+    id is a harness-issued uuid; '' and 'unknown' never get here."""
+    path = Path(state) / 'bridge-sessions' / hashlib.sha256(f'{harness}\0{session_id}'.encode()).hexdigest()[:24]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
+    temp.write_text(str(project) + '\n', encoding='utf-8')
+    try:
+        if temp.read_text(encoding='utf-8') != str(project) + '\n':
+            raise OSError(f'pin write came back short: {temp}')   # disk full: no pin at all is better than a cut one
+        try:
+            os.link(temp, path)
+        except FileExistsError:
+            if not _pin_text(path):   # an empty or cut pin of an older run: replaced, never read back
+                os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+    pinned = _pin_text(path)
+    if not pinned:
+        raise OSError(f'pin file unreadable after writing: {path}')
+    return Path(pinned)
+
+
 def origin(payload, harness):
     cwd = working_directory(payload, harness)
     if cwd is None:
@@ -176,6 +222,17 @@ def eligible(cwd, vault, roots):
     return not any((p / '.memrove-runtime.json').exists() for p in (cwd, *cwd.parents))
 
 
+def _log_error(state, harness, exc):
+    """A dropped lifecycle event leaves a line in <state>/bridge-errors.jsonl (never in the host's output); without a state dir, one stderr line."""
+    import time
+    line = json.dumps({'ts': time.time(), 'harness': harness, 'error': type(exc).__name__, 'message': str(exc)[:200]})
+    try:
+        with open(Path(state) / 'bridge-errors.jsonl', 'a', encoding='utf-8') as f:
+            f.write(line + '\n')
+    except (OSError, TypeError):  # TypeError: state is None
+        print('memrove bridge: ' + line, file=sys.stderr)
+
+
 def shell_command(argv):
     if any(any(c in str(value) for c in '\r\n\x00') for value in argv):
         raise ValueError('Unsupported command path')
@@ -191,6 +248,7 @@ def shell_command(argv):
 def main(argv=None):
     if hasattr(sys.stdin, 'reconfigure'):
         sys.stdin.reconfigure(encoding='utf-8')
+    state = None
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--vault', type=Path, required=True)
     parser.add_argument('--state', type=Path, help='Defaults to the installed vault runtime locator')
@@ -243,9 +301,10 @@ def main(argv=None):
         # Stable per-project session namespace prevents identical session IDs in
         # two external projects from satisfying each other's receipt checkpoints.
         payload['cwd'] = str(cwd)
-        payload['session_id'] = json.dumps([str(cwd), payload.get('session_id', 'unknown')])
+        project = pinned_project(state, args.harness, payload['session_id'], project_dir(cwd, roots))  # not the cwd: one session stays one session wherever its cwd moves
+        payload['session_id'] = json.dumps([str(project), payload.get('session_id', 'unknown')])
         if payload.get('event_id'):
-            payload['event_id'] = json.dumps([args.harness, str(cwd), event, payload['event_id']])
+            payload['event_id'] = json.dumps([args.harness, str(project), event, payload['event_id']])
         session = hashlib.sha256(payload['session_id'].encode()).hexdigest()[:24]
         from memrove_v3_hook import main as hook_main, output_context
         previous_argv, previous_stdin = sys.argv, sys.stdin
@@ -259,7 +318,7 @@ def main(argv=None):
             sys.argv, sys.stdin = previous_argv, previous_stdin
         # Never inject Companion/history into an unrelated repository. The agent
         # can explicitly request scoped context after reading this tiny bootstrap.
-        if event != 'SessionStart' or not args.context_chars or settings['context_mode'] == 'off':
+        if event != 'SessionStart' or not args.context_chars:   # context_mode is retired (memrove_v3_preferences.RETIRED): the bridge block is always on
             print('{}'); return 0
         cli = [sys.executable, str(vault / 'memrove.py')]
         command = ('& ' + ' '.join("'" + v.replace("'", "''") + "'" for v in cli)
@@ -274,19 +333,21 @@ def main(argv=None):
         if read_project_context(state):
             try:
                 proj_info = origin(payload, args.harness)
-                rem_budget = min(1200, max(0, args.context_chars - len(text) - 2))
+                from memrove_v3_frame import OVERHEAD, frame
+                rem_budget = min(1200, max(0, args.context_chars - len(text) - 2 - OVERHEAD))   # the frame has to fit the budget too
                 extra = project_context(vault, state, proj_info.get('project_id', ''), proj_info.get('project', ''), budget=rem_budget)
-                if extra:
-                    text = text + '\n\n' + extra
+                if extra:   # record titles are stored text: framed; the bridge's own instructions above stay plain
+                    text = text + '\n\n' + frame(extra)
             except Exception:
                 pass  # The optional block never costs the startup instructions.
         # Do not cut a command, path or JSON token in half for a small budget.
-        print(json.dumps(output_context(args.harness, event, text)) if len(text) <= args.context_chars else '{}')
+        print(json.dumps(output_context(event, text)) if len(text) <= args.context_chars else '{}')
         return 0
-    except Exception:
+    except Exception as exc:
         if args.print_config:
             print('Bridge configuration invalid; verify paths and budget.', file=sys.stderr)
             return 1
+        _log_error(state or args.state, args.harness, exc)
         print('{}')  # Never block the host or expose a path/payload in an error.
         return 0
 

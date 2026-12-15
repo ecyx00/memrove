@@ -11,8 +11,11 @@ stored             record fields evidence_state ("verified"|"unverified") and ev
 Stdlib only; no network, no model. Batch: memrove_v3_evidence.backfill(Core(vault, state), dry=False) -> counts.
 """
 import bisect
+import glob
+import hashlib
 import json
 import re
+from pathlib import Path
 
 import memrove_v3_chatlog as chatlog
 
@@ -25,6 +28,31 @@ SEP = "\0"
 
 def norm(s):
     return " ".join(str(s).split()).casefold()
+
+
+def span_sha(text, span):
+    """Short hash of the normalised words a record's content_span points at; stored as `content_sha` so a later read can tell the message changed or renumbered."""
+    return hashlib.sha256(norm(text[span[0]:span[1]]).encode()).hexdigest()[:16]
+
+
+def check_quote(rec, msg, auth=None):
+    """On-read check of a record against the message its content_msg resolves to -> None (nothing to check), "ok", or "mismatch: <why>".
+    Checks: content_span lies inside the message and, when `content_sha` is stored, hashes the same; the owner's `quote` (and the text of a cue-captured user_quote record) is a substring of the content message or, when given, of `auth` (the authority_msg: the owner's approval of an agent-spoken content_msg)."""
+    text, why, ran = str(msg.get("text") or ""), [], False
+    sp = rec.get("content_span")
+    if sp is not None:
+        ran = True
+        if not (isinstance(sp, list) and len(sp) == 2 and all(isinstance(x, int) and not isinstance(x, bool) for x in sp) and 0 <= sp[0] < sp[1] <= len(text)):
+            why.append("span outside the message")
+        elif rec.get("content_sha") and rec["content_sha"] != span_sha(text, sp):
+            why.append("span text changed")
+    own = rec.get("verified_by") == "user_quote" and str(rec.get("source") or "").startswith("notes/captured/")  # cue capture: the text IS the owner's words; an agent's --user save keeps a paraphrase
+    for q in (rec.get("quote"), rec.get("text") if own else None):
+        if q and len(norm(q)) >= MIN:
+            ran = True
+            if norm(q) not in norm(text) and not (auth and norm(q) in norm(auth.get("text") or "")):
+                why.append("quote not in the message")
+    return ("mismatch: " + "; ".join(dict.fromkeys(why))) if why else "ok" if ran else None
 
 
 class Log:
@@ -73,11 +101,20 @@ def quotes(r):
     return [(norm(q), u) for q, u in out if len(norm(q)) >= MIN]
 
 
-def owner_quote(state, quote, why):
-    """The --user gate: the first candidate (the --quote value, then each quoted span of --why) found verbatim in a user message, else None."""
-    cands = [quote or ""] + [next(g for g in m if g) for m in WHY_SPAN.findall(why or "")]
-    log = load(state)
-    return next((c for c in cands if len(norm(c)) >= MIN and Log.find(log.user, norm(c))), None)
+def transcript_user(session, home=None):
+    """The owner's messages of one live Claude transcript, read from the file: the chat log lags the current turn."""
+    return [m for p in (Path(home) if home else Path.home()).glob(f".claude/projects/*/{glob.escape(session)}.jsonl") for m in chatlog.claude_source(p, 0)[0] if m["kind"] == "user"]
+
+
+def owner_quote(state, quote, why, session=None, home=None):
+    """The --user gate: the first candidate (the --quote value, then each quoted span of --why) found verbatim in a user message of the chat log,
+    else of the session's own transcript (the current turn is not logged yet), else None. Verbatim only: a paraphrase or an assistant line fails both."""
+    cands = [c for c in [quote or ""] + [next(g for g in m if g) for m in WHY_SPAN.findall(why or "")] if len(norm(c)) >= MIN]
+    hit = next((c for c in cands if Log.find(load(state).user, norm(c))), None) if cands else None
+    if hit or not (cands and session):
+        return hit
+    live = Log(transcript_user(session, home))
+    return next((c for c in cands if Log.find(live.user, norm(c))), None)
 
 
 def verify(state, record, log=None):
@@ -107,6 +144,8 @@ def mark(core, rid, log=None):
     with core.store._connect() as db:
         r = json.loads(db.execute("SELECT payload FROM records WHERE id=?", (rid,)).fetchone()[0])
     ev = verify(core.state, r, log)
+    if not ev and r.get("session"):  # the current turn is in the live transcript, not in the chat log yet: "unverified" there would be a lag artifact (as in owner_quote)
+        ev = verify(core.state, r, Log(transcript_user(r["session"])))
     state = "verified" if ev else "unverified"
     if (r.get("evidence_state"), r.get("evidence_refs")) != (state, ev):
         core._patch(rid, "evidence", evidence_state=state, evidence_refs=ev)

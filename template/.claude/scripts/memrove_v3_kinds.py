@@ -10,6 +10,9 @@ ORIGINS = ("user_explicit", "agent_inference", "external_source", "derived")
 SCOPE = re.compile(r"project:[^\s:]+|user|technical|learning|personal")
 # Brief section 21. Overridden per client by <state>/client-scopes.json, e.g. {"claude_code": ["project", "user"]}.
 CLIENT_DEFAULTS = {"claude_code": ["project", "user", "technical", "learning"]}
+# The one list of record statuses no reader serves as current (recall, context, rules, topics, cards, graph, reflect). A flagged record (review_required) is still served, with its flag.
+NON_SERVABLE = ("retired", "rejected", "dropped_llm", "deleted_by_user", "source_missing", "superseded", "stale")  # stale: a derived record whose inputs changed or closed (memrove_v3_stale); its job regenerates it as active
+NON_SERVABLE_SQL = ",".join(repr(s) for s in NON_SERVABLE)  # for `status NOT IN (...)`; the values are fixed strings, never input
 
 
 @functools.lru_cache(maxsize=1)

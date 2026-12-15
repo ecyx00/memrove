@@ -4,8 +4,10 @@ import json
 import sqlite3
 from pathlib import Path
 
+from memrove_v3_kinds import NON_SERVABLE
+
 KINDS = ("decision", "rejected", "preference")  # kinds that take part in supersede chains
-GONE = ("retired", "rejected", "dropped_llm", "deleted_by_user", "source_missing", "superseded")
+GONE = NON_SERVABLE
 
 
 def overlap(mine, theirs):
@@ -42,19 +44,11 @@ def neighbours(state, project, text, exclude=None, n=3):
 
 
 def line(neighbour, new):
-    """One question per neighbour, its three answers as ready `memrove settle` commands."""
-    i, d, t = neighbour
-    return (f"neighbour rec:{i} ({d} {t}): can the new record stand in for {i} everywhere?\n"
-            f"  yes: memrove settle {new} {i} --replaces\n"
-            f"  it narrows or builds on it: memrove settle {new} {i} --rests-on --why-link \"<why>\"\n"
-            f"  neither: memrove settle {new} {i} --unrelated")
+    """One line per neighbour with its ready `memrove settle` command; the meaning of each answer is said once, in HOW (offer prints it after the lines).
+    A neighbour from a near edge carries its score (a fourth item)."""
+    i, d, t, *score = neighbour
+    return f"neighbour rec:{i} ({d} {t}){f' near {score[0]:.2f}' if score else ''} -> memrove settle {new} {i} --replaces | --rests-on | --refines | --contradicts | --unrelated"
 
 
-def topic_line(state, project, n=8):
-    """'topics of <project> (reuse with --topic): a, b, c' (most recent first), or '' when it has none. Never raises."""
-    try:
-        from memrove_v3_heads import topics
-        t = topics(state, project, n)
-        return f"topics of {project} (reuse with --topic): " + ", ".join(t) if t else ""
-    except Exception:
-        return ""
+HOW = ('  answer each: --replaces = the new record stands in for it everywhere; --rests-on = builds on it; --refines = narrows it; --contradicts = they disagree '
+       '(these three need --why-link "<why>"); --unrelated = no link')

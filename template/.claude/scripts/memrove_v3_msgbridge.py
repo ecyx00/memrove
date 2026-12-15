@@ -237,7 +237,7 @@ def run(ctx, apply=False, llm=True, max_calls=40, cache_file=None, out=None, run
     stage = {}
     for v in found.values():
         stage[v['stage']] = stage.get(v['stage'], 0) + 1
-    edges = db.execute('SELECT src,dst,type FROM graph_edges').fetchall()
+    edges = db.execute("SELECT src,dst,type FROM graph_edges WHERE type!='near'").fetchall()
     nodes = {r[0] for r in db.execute("SELECT id FROM graph_nodes WHERE prov NOT LIKE '%bridge-restore%'")}  # a restored node proves nothing
     missing = restore_concepts(db, apply, graph.now())
     status = edge_status(edges, nodes, found, matcher)
@@ -277,7 +277,7 @@ NONOWNER = re.compile(r'^\s*This session is being continued|<system-reminder>|<c
 VERDICTS = ('approves', 'acts_on')
 # authority_msg only for owner-spoken content (verified). authority_candidate / rejection_candidate are Haiku picks of agent-spoken content,
 # evaluated at 0.58-0.73 precision: NO code may read them for ranking, demotion, closing or edge status (tests/v3_provenance_test.py greps for readers).
-WRITE = ('content_msg', 'content_span', 'authority_msg', 'authority_candidate', 'authority_verdict', 'authority', 'rejection_candidate', 'trigger_msg',
+WRITE = ('content_msg', 'content_span', 'content_sha', 'authority_msg', 'authority_candidate', 'authority_verdict', 'authority', 'rejection_candidate', 'trigger_msg',
          'prov_stage', 'prov_source')
 NEEDS_AUTH = ('decision', 'preference', 'rejected')  # agent-spoken lesson|note are findings: content provenance is enough
 PSYSTEM = ("You get saved memory records (id, text; usually an English paraphrase) and the numbered chat messages of ONE session, each as "
@@ -306,7 +306,7 @@ def verify(msg, ids, content_msg=None, span=None, authority_msg=None):
         sp = find_span(msg[content_msg]['text'], span) if ok(content_msg) else None
         if not sp:
             return out  # a claimed content message that fails also voids the authority that leans on it
-        out.update(content_msg=content_msg, content_span=sp)
+        out.update(content_msg=content_msg, content_span=sp, content_sha=evidence.span_sha(msg[content_msg]['text'], sp))  # the hash lets a later read tell the message changed or moved
     if ok(authority_msg) and msg[authority_msg]['kind'] == 'user' and authority_msg >= (content_msg if content_msg is not None else authority_msg):
         out['authority_msg'] = authority_msg
     return out
@@ -603,7 +603,7 @@ def run_provenance(ctx, apply=False, max_calls=None, out=None, runner=None, home
     finally:
         if cache_file:
             Path(cache_file).write_text(json.dumps(cache))
-    edges = db.execute('SELECT src,dst,type FROM graph_edges').fetchall()
+    edges = db.execute("SELECT src,dst,type FROM graph_edges WHERE type!='near'").fetchall()
     nodes = {r[0] for r in db.execute("SELECT id FROM graph_nodes WHERE prov NOT LIKE '%bridge-restore%'")}  # a restored node proves nothing
     status = prov_edge_status(edges, nodes, res, chat)
     per_type = {}

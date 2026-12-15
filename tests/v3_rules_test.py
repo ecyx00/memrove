@@ -65,7 +65,7 @@ class RulesTest(unittest.TestCase):
             rec("q-4", "preference", "her zaman fransızca cevap ver", "2026-10-06", project="alpha",
                 assessments=judged("In alpha, Claude replies to the owner in French.", "project", "alpha")),
             rec("q-5", "preference", "ingilizce olmalı her şey", "2026-10-13", status="dropped_llm",
-                assessments=judged("Everything Claude writes except replies to the owner is English.")),   # J1 dropped it on a wrong referent; the wider window says rule
+                assessments=judged("Everything Claude writes except replies to the owner is English.")),   # not live: a dropped record is no rule, whatever the restate step said
             rec("q-6", "preference", "kısa cevap olsun", "2026-10-13", status="dropped_llm", assessments=judged("", standing="no")),
             rec("p-7", "decision", "agent inferred rule", "2026-10-13", origin_type="agent_inference", verified_by="llm",
                 assessments=judged("Claude infers a rule on its own.")),
@@ -75,7 +75,7 @@ class RulesTest(unittest.TestCase):
         self.assertNotIn("clay orange", b)           # the older contradicting rule is hidden
         self.assertIn("replies to the owner in French", b)   # the current project's rule
         self.assertNotIn("widgetco", b)                  # another project's rule
-        self.assertIn("Everything Claude writes", b)  # the restate judgement, not the J1 drop, decides
+        self.assertNotIn("Everything Claude writes", b)  # status dropped_llm: not live
         self.assertNotIn("kısa cevap", b)            # not a standing rule
         self.assertNotIn("infers a rule", b)         # inferred records are not owner rules
         self.assertNotIn("French", rules.block(d, "alpha", global_only=True))
@@ -125,7 +125,7 @@ class RulesTest(unittest.TestCase):
         self.assertEqual(sum(f"rule number {i} " in ctx for i in range(30)), 8)   # the subagent form is capped at 8 global lines
         self.assertNotIn("left out", ctx)
 
-    def test_subagent_start_carries_no_project_rules(self):
+    def test_subagent_start_carries_its_own_projects_rules_only(self):
         d = store([rec("q-1", "preference", "x", "2026-10-13", assessments=judged("Everything Claude writes is English.")),
                    rec("q-2", "rejected", "x", "2026-10-13", project="acme", assessments=judged("In Acme, there is no widgetco.", "project", "acme")),
                    rec("q-3", "rejected", "x", "2026-10-13", project="beta", assessments=judged("In Beta, there is no gadgetco.", "project", "beta"))])
@@ -136,8 +136,7 @@ class RulesTest(unittest.TestCase):
                                text=True, capture_output=True, env={**os.environ, "MEMROVE_STATE": d}, timeout=10)
             ctx = json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"]
             self.assertIn("Everything Claude writes is English.", ctx)
-            self.assertNotIn("widgetco", ctx)   # project rules reach a subagent only when recalled as relevant to its brief
-            self.assertNotIn("gadgetco", ctx)
+            self.assertEqual(("widgetco" in ctx, "gadgetco" in ctx), (name == "acme", name == "beta"))   # the cwd's project rules, never another project's
 
     def test_only_restated_standing_rules_enter_the_block(self):
         d = store([
@@ -153,6 +152,11 @@ class RulesTest(unittest.TestCase):
         b = rules.block(d, "alpha")
         self.assertEqual([ln for ln in b.splitlines()[1:]], ["- The owner wants commits in English."])
         self.assertEqual(rules.block(store([])), "")
+
+    def test_a_record_that_is_not_live_is_not_listed(self):
+        d = store([rec(f"q-{n}", "preference", "x", "2026-10-12", status=st, assessments=judged(f"The owner wants rule {n}."))
+                   for n, st in enumerate(("active", "dropped_llm", "superseded", "retired"))])
+        self.assertEqual([i for *_, i in rules.rules(d)], ["q-0"])
 
     def test_a_correction_hides_the_old_rule_only_once_it_is_restated(self):
         old = "The assistant must write everything in English."
@@ -375,8 +379,63 @@ class LoadedClaudeMdTest(unittest.TestCase):
         log = [json.loads(ln) for ln in (Path(d) / "rules-dropped.jsonl").read_text().splitlines()]
         self.assertEqual([x["ids"] for x in log], [["q-1"]])
 
+    def test_within_needs_the_same_word_order(self):
+        self.assertTrue(rules._within(rules._words("Review before every commit"), rules._words("- Review before every commit, then push.")))
+        self.assertFalse(rules._within(rules._words("Review before every commit"), rules._words("Commit before every review.")))
+
     def test_words_stems(self):
-        self.assertEqual(rules._words("needs add ids"), {"need", "add", "ids"})
+        self.assertEqual(rules._words("needs add ids"), ["need", "add", "ids"])
+
+class DollFixesTest(unittest.TestCase):
+    """tools doll T3 (CLAUDE.md dedupe by content words, project prefix stripped, global rules only against the global file) and T2 (audience)."""
+
+    def setUp(self):
+        from unittest.mock import patch
+        self.home = Path(tempfile.mkdtemp(prefix="v3-home-")).resolve()
+        (self.home / ".claude").mkdir()
+        (self.home / "acme" / ".git").mkdir(parents=True)
+        (self.home / ".claude" / "CLAUDE.md").write_text("- Reply to me in Turkish. Everything else is English.\n")
+        (self.home / "acme" / "CLAUDE.md").write_text("- Frontend work stays on Claude, not the DeepSeek harness. Each agent sets its model.\n- Never ship the sidebar closed.\n")
+        p = patch.object(Path, "home", return_value=self.home)
+        p.start()
+        self.addCleanup(p.stop)
+        self.d = store([
+            rec("p-1", "preference", "x", "2026-10-01", project="acme", assessments=judged("In acme, frontend work stays on Claude, not the DeepSeek harness.", "project", "acme")),
+            rec("p-2", "preference", "x", "2026-10-02", project="acme", assessments=judged("In acme, the report exporter writes one file per customer.", "project", "acme")),
+            rec("g-1", "preference", "x", "2026-10-03", assessments=judged("Frontend work stays on Claude, not the DeepSeek harness.")),   # words in a PROJECT file only
+            rec("g-2", "preference", "x", "2026-10-04", assessments=judged("Everything else is English; replies to the owner are Turkish.")),
+            rec("m-1", "preference", "x", "2026-10-05", assessments=judged("The owner opens every new session in the tmux window.", "global"), rule_audience="main"),
+            rec("m-2", "preference", "x", "2026-10-06", assessments=judged("Claude names every temp file with a date prefix.", "global")),
+        ])
+
+    def test_t3_project_prefix_is_stripped_and_each_claude_md_line_is_matched_by_content(self):
+        dropped = []
+        got = {t[3] for t in rules.rules(self.d, "acme", cwd=str(self.home / "acme"), dropped=dropped)}
+        self.assertEqual(dropped, ["p-1"])   # prefix off, then its words sit in one CLAUDE.md line
+        self.assertIn("p-2", got)
+        self.assertIn("g-1", got)            # global: the words sit only in the project's CLAUDE.md, so it stays
+        self.assertIn("g-2", got)            # near the global line but a different rule: kept
+
+    def test_t3_global_rule_dropped_when_its_words_are_in_the_global_file(self):
+        (self.home / ".claude" / "CLAUDE.md").write_text("- Frontend work stays on Claude, not the DeepSeek harness.\n")
+        dropped = []
+        rules.rules(self.d, "acme", cwd=str(self.home / "acme"), dropped=dropped)
+        self.assertEqual(sorted(dropped), ["g-1", "p-1"])
+
+    def test_t2_short_block_gives_agents_project_rules_without_main_only_and_claude_md_repeats(self):
+        ids = []
+        out = rules.short_block(self.d, ids=ids, cwd=str(self.home / "acme"))
+        self.assertEqual(sorted(ids), ["g-1", "g-2", "m-2", "p-2"])
+        self.assertNotIn("tmux", out)                  # audience main: main's own conduct
+        self.assertIn("report exporter", out)          # the cwd's project rule
+        self.assertNotIn("p-1", ids)                   # said by the project's CLAUDE.md
+        self.assertIn("tmux", rules.block(self.d, "acme"))   # the main session still gets it
+
+    def test_t2_audience_is_read_from_the_restate_answer_too(self):
+        d = store([rec("m-3", "preference", "x", "2026-10-05", assessments={"restate": {"state": "assessed", "answers": {
+            "standing_rule": "yes", "scope": "global", "project": "", "sentence": "The owner works in long sessions with main.", "audience": "main"}}})])
+        self.assertEqual(rules.short_block(d), "")
+        self.assertIn("long sessions", rules.block(d))
 
 
 if __name__ == "__main__":

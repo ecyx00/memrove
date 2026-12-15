@@ -80,6 +80,24 @@ class HookTest(unittest.TestCase):
         self.hook.enqueue_event(self.vault, self.state, self.payload, "codex")
         self.assertEqual(self.hook.drain_queue(self.vault, self.state)["processed"], 0)
 
+    def test_worker_sweeps_old_typer_rows_once_a_day(self):
+        import sqlite3
+        import memrove_v3_graph as G
+        self.seed()
+        db = sqlite3.connect(self.state / "memory.sqlite3")
+        self.addCleanup(db.close)
+        G.ensure(db)
+        add = lambda src: (db.execute("INSERT INTO typer_queue(src,dst,ts) VALUES (?,'z','2026-11-29T09:36:48+00:00')", (src,)), db.commit())
+        count = lambda: db.execute("SELECT count(*) FROM typer_queue").fetchone()[0]
+        add("a")
+        self.hook.enqueue_event(self.vault, self.state, self.payload, "codex")
+        self.hook.drain_queue(self.vault, self.state)
+        self.assertEqual(count(), 0)  # swept by the worker
+        add("b")
+        self.hook.enqueue_event(self.vault, self.state, dict(self.payload, event_id="e2"), "codex")
+        self.hook.drain_queue(self.vault, self.state)
+        self.assertEqual(count(), 1)  # the second drain, the same day: no sweep
+
     def test_worker_syncs_incrementally(self):
         from memrove_v3_sync import SyncEngine
         self.seed()

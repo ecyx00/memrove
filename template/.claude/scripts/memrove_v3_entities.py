@@ -88,9 +88,9 @@ def record_doc_entities(store, doc_id, ents, db=None, lk=None):
     try:
         known = _load(db)
         db.execute("DELETE FROM links WHERE src=? AND rel=?", (doc_id, REL))
-        for e in known.values():  # re-tagging: detach first, re-attach below
-            if doc_id in e["sources"]:
-                e["sources"].remove(doc_id)
+        had = [e for e in known.values() if doc_id in e["sources"]]
+        for e in had:  # re-tagging: detach first, re-attach below
+            e["sources"].remove(doc_id)
         n = 0
         for raw in ents[:MAX_PER_DOC]:
             if not isinstance(raw, dict) or not isinstance(raw.get("name"), str) or not fold(raw["name"]):
@@ -115,6 +115,10 @@ def record_doc_entities(store, doc_id, ents, db=None, lk=None):
             hit.pop("status", None)  # a new live source revives a source_missing entity
             lk.add(doc_id, hit["id"], REL, 0.7, db=db)
             n += 1
+        for e in had:
+            if doc_id not in e["sources"]:  # detached for good: its profile lines rested on the doc
+                _drop_cited(e, doc_id)
+                e["stale"] = True
         for e in list(known.values()):
             if e["sources"]:
                 _save(db, e)
@@ -127,11 +131,19 @@ def record_doc_entities(store, doc_id, ents, db=None, lk=None):
             ctx.__exit__(None, None, None)
 
 
-def refresh_stale(store):
-    """Source hash changed or source removed -> stale=true (the J4 queue). Entities left without live sources become status=source_missing (kept, never matched or projected). -> stale count."""
+def _drop_cited(e, doc_id):
+    """Profile lines whose trailing [id] names `doc_id` rested on a doc that is detached or changed: they must not be served."""
+    e["profile"] = [p for p in e.get("profile", []) if not p["t"].endswith(f"[{doc_id}]")]
+
+
+def refresh_stale(store, only=None):
+    """Source hash changed or source removed -> stale=true (the J4 queue). Entities left without live sources become status=source_missing (kept, never matched or projected). -> stale count.
+    only: entity ids to look at (memrove_v3_stale marks the ones its scan found; a legacy entity with no source hashes is not touched)."""
     with store._connect() as db:
         ents, shas, n = _load(db), _doc_shas(db), 0
         for e in ents.values():
+            if only is not None and e["id"] not in only:
+                continue
             live = [s for s in e["sources"] if s in shas]
             changed = len(live) != len(e["sources"]) or any(e["source_hashes"].get(s) != shas[s] for s in live)
             if not live:  # every source doc vanished: keep the row for the audit trail, out of match() and the entity note
@@ -140,6 +152,9 @@ def refresh_stale(store):
                     db.execute("DELETE FROM links WHERE dst=? AND rel=?", (e["id"], REL))
                 continue
             if changed or e.get("status") == "source_missing":
+                for s in e["sources"]:
+                    if s not in live or e["source_hashes"].get(s) != shas[s]:
+                        _drop_cited(e, s)
                 e.pop("status", None)
                 e["sources"], e["stale"] = live, True
                 db.execute("DELETE FROM links WHERE dst=? AND rel=? AND src NOT IN (%s)" % ",".join("?" * len(live)), (e["id"], REL, *live))
@@ -219,7 +234,10 @@ def compile_entities(store, vault, state, root=None, limit=MAX_J4):
             cur["evidence_hash"] = ev  # answered: the same evidence is never asked again, even when the answer had no citable line
             if profile:
                 cur.update(profile=profile, compiled_at=time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()), origin_type="derived", model_version=llm.MODEL)
-            cur.update(stale=False, source_hashes={s: shas[s] for s in cur["sources"] if s in shas})
+            if cur["sources"] == e["sources"]:
+                cur.update(stale=False, source_hashes={s: shas[s] for s in cur["sources"] if s in shas})
+            else:  # a re-tag attached or detached a doc during the model call: this profile never saw it, so the entity stays stale
+                cur.update(stale=True, source_hashes={s: shas[s] for s in e["sources"] if s in shas})
             _save(db, cur)
         n += bool(profile)
     return n

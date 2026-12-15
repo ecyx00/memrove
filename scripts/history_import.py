@@ -140,7 +140,7 @@ def main():
             n = llm.session_notes(engine, vault, state, [ev], None, {"left": 10 ** 6, "calls": 0, "cost": 0.0})
             card.draft_all(engine, vault, state, [dict(ev, day=s["last"])])
         finally:
-            lock.unlink(missing_ok=True)
+            lock.release()
         ids = new_ids(state, s["sid"], before)
         with open(journal, "a") as f:
             f.writelines(json.dumps({"id": x, "session": s["sid"], "source": s["source"], "day": s["start"]}) + "\n" for x in ids)

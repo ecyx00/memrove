@@ -2,8 +2,10 @@
 """Topic heads: write-up front matter, remember --topic, heads view, project/search presentation, threads off, doctor line, agent rule."""
 import json
 import os
+import sqlite3
 import subprocess
 import sys
+from frame_util import unframe
 import tempfile
 import time
 import unittest
@@ -33,8 +35,10 @@ class TopicHeads(unittest.TestCase):
         self.addCleanup(patch.stop)
 
     def cli(self, *a):
-        return subprocess.run([sys.executable, str(ROOT / "scripts/memrove_v3.py"), "--vault", str(self.vault), "--state", str(self.state), *a],
-                              env=self.env, capture_output=True, text=True)
+        p = subprocess.run([sys.executable, str(ROOT / "scripts/memrove_v3.py"), "--vault", str(self.vault), "--state", str(self.state), *a],
+                           env=self.env, capture_output=True, text=True)
+        p.stdout = unframe(p.stdout)
+        return p
 
     def remember(self, text, topic, *extra, kind="decision"):
         r = self.cli("remember", text, "--kind", kind, "--topic", topic, "--why", "because", "--cwd", str(self.proj), *extra)
@@ -52,12 +56,12 @@ class TopicHeads(unittest.TestCase):
         w = H._writeup(self.docs / "2026-10-12-e92-ledger.md", "myproj", self.docs)
         self.assertEqual((w["topic"], w["status"], w["day"], w["keyed"]), ("e92", "", "2026-10-12", False))  # experiment prefix groups
 
-    def test_remember_topic_and_nudge_lists_slugs(self):
+    def test_remember_topic_prints_no_topic_list(self):
         _, err = self.remember("Use zebrafish queue for ingestion", "ingest-queue")
-        self.assertIn("topics of myproj (reuse with --topic): ingest-queue", err)
+        self.assertNotIn("reuse with --topic", err)
         time.sleep(1.1)  # recorded_at has second resolution
         _, err = self.remember("Paint the bike shed green", "shed-colour")
-        self.assertIn("topics of myproj (reuse with --topic): shed-colour, ingest-queue", err)
+        self.assertNotIn("reuse with --topic", err)
         import sqlite3
         db = sqlite3.connect(self.state / "memory.sqlite3")
         topics = {json.loads(p).get("topic") for (p,) in db.execute("SELECT payload FROM records")}
@@ -150,11 +154,6 @@ class TopicHeads(unittest.TestCase):
         r = self.cli("doctor", "--json") if False else self.cli("doctor")
         self.assertIn("1 write-ups in the last 7 days without a topic", r.stdout, r.stderr[-300:])
 
-    def test_agent_rule_asks_for_front_matter(self):
-        import memrove_v3_jit as jit
-        self.assertIn("front matter: topic", jit.SUBAGENT_RULE)
-        self.assertEqual(jit.RULE.count("front matter"), 1)
-
     def test_h3_backfilled_facets_stay_visible(self):
         import memrove_v3_heads as H
         (self.docs / "2026-10-01-e87-job-set.md").write_text("# Job set\n\nThe job set is fixed. More.\n")
@@ -183,6 +182,69 @@ class TopicHeads(unittest.TestCase):
         self.assertEqual(H.start_view(self.state, str(self.proj), cap=60).count("[topic-"), 1)  # cap drops lines, never cuts one
         self.assertEqual(H.start_view(self.state, str(self.proj.parent)), "")  # another cwd, no heads
 
+    def test_h1b_compact_carries_session_decisions_with_why_and_falls_back_on_error(self):
+        import io
+        import memrove_v3_card as card
+        import memrove_v3_hook as hook
+        (self.docs / "2026-10-01-t0.md").write_text("---\ntopic: topic-0\nstatus: open\ndecision: head decision zero\nnext: n\n---\n")
+        for i in range(6):
+            self.remember(f"decision text {i} " + "w" * 400, f"t{i}", "--session", "s1")
+        payload = {"source": "compact", "cwd": str(self.proj), "session_id": "s1"}
+        out = hook.session_start(self.state, payload, self.vault)[0]
+        self.assertIn("decisions for the work at hand", out)
+        self.assertEqual(out.count("(why: because)"), 4)   # top 4, each with its why; text cut at 240 chars
+        self.assertNotIn("w" * 241, out)
+        self.assertNotIn("heads (newest per topic)", out)   # the decisions replace the heads
+        self.assertNotIn("decisions for the work at hand", hook.session_start(self.state, {**payload, "source": "startup"}, self.vault)[0])
+        with mock.patch.object(card, "decisions", side_effect=sqlite3.OperationalError("boom")), mock.patch("sys.stderr", io.StringIO()) as err:
+            old = hook.session_start(self.state, payload, self.vault)[0]
+        self.assertIn("heads (newest per topic)", old)   # the old heads view, not the decisions
+        self.assertNotIn("decisions for the work at hand", old)
+        self.assertIn("compact decisions failed", err.getvalue())
+
+    def test_h1c_compact_query_takes_the_summary_own_text_not_claude_codes_closing_text(self):
+        import memrove_v3_hook as hook
+        # shape of a real compaction record (user, isCompactSummary, string content, summary between "Summary:" and "If you need specific details"), neutral content
+        summary = ("This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\n"
+                   "<system-reminder>\n<tools-used-before-summary>Bash, Read</tools-used-before-summary>\n</system-reminder>\nSummary:\n## 1. Intent\n\nTune the gearbox widget.\n\n"
+                   "## 9. Next step\n\nMeasure gearbox torque after the widget swap.\n\n"
+                   "If you need specific details from before compaction (like exact code snippets, error messages, or content you generated), read the full transcript at: /tmp/x/abc.jsonl\n"
+                   "Continue the conversation from where it left off without asking the user any further questions. Resume directly.\n\n"
+                   "The messages after this summary are the most recent messages from before compaction, kept verbatim. The summary was written without seeing them.")
+        rows = [{"type": "user", "message": {"role": "user", "content": "check the sprocket ratio please"}},
+                {"type": "user", "isCompactSummary": True, "isVisibleInTranscriptOnly": True, "message": {"role": "user", "content": summary}}]
+        tp = Path(self.tmp.name) / "t.jsonl"
+        tp.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+        tail = hook.summary_tail(str(tp))
+        self.assertTrue(tail.endswith("Measure gearbox torque after the widget swap."))
+        q = hook.compact_query(str(tp))
+        self.assertIn("sprocket ratio", q)
+        for boilerplate in ("transcript", "Continue the conversation", "without seeing", "recent words", "kept verbatim"):
+            self.assertNotIn(boilerplate, q)
+        tp.write_text(json.dumps({**rows[1], "message": {"role": "user", "content": summary.replace("If you need specific details", "If you want details")}}) + "\n")
+        self.assertEqual(hook.summary_tail(str(tp)), "")   # closing text not found: the summary is left out of the query, not guessed
+
+    def test_h1d_compact_ranking_writes_no_vectors_and_is_cut_at_its_budget(self):
+        import io
+        import time
+        import memrove_v3_card as card
+        for i in range(6):
+            self.remember(f"gearbox decision {i} " + "w" * 50, f"t{i}", "--session", "s1")
+        from memrove_v3_project import project_name
+        project = project_name(str(self.proj), self.state, self.vault)
+        words = "gearbox decision widget torque"
+        vec = self.state / "vectors.sqlite3"   # a save may cache its near-edge vectors there; the hook must not touch it
+        before = vec.stat().st_mtime_ns if vec.exists() else None
+        text, ids = card.decisions(self.state, project, "s1", words=words)
+        self.assertEqual(len(ids), 4)
+        self.assertEqual(vec.stat().st_mtime_ns if vec.exists() else None, before)   # the hook never writes vectors
+        with mock.patch.object(card, "_relevant", side_effect=lambda *a: time.sleep(3)), mock.patch("sys.stderr", io.StringIO()) as err:
+            t0 = time.monotonic()
+            text, ids = card.decisions(self.state, project, "s1", words=words, budget=0.2)
+        self.assertLess(time.monotonic() - t0, 1.5)
+        self.assertEqual(len(ids), 4)   # recency filled in
+        self.assertIn("over its 0.2 s budget", err.getvalue())
+
     def test_h2_write_time_check(self):
         import memrove_v3_jit as jit
         (self.docs / "2026-10-01-ingest-queue.md").write_text("---\ntopic: ingest-queue\nstatus: open\ndecision: x\nnext: y\n---\n")
@@ -193,11 +255,11 @@ class TopicHeads(unittest.TestCase):
         self.assertEqual(out["hookEventName"], "PostToolUse")
         for key in ("topic", "status", "decision", "next"):
             self.assertIn(key, out["additionalContext"])
-        self.assertIn("existing topics: ingest-queue", out["additionalContext"])
+        self.assertNotIn("existing topics", out["additionalContext"])   # the flag was true 0 of 69 times
         self.assertEqual(out["additionalContext"].count("\n"), 0)
         new = self.docs / "2026-10-13-queue-retry.md"
         new.write_text("---\ntopic: queue-retry\nstatus: open\ndecision: d\nnext: n\n---\n")
-        self.assertIn("existing topics: ingest-queue", call(new, "Edit")["hookSpecificOutput"]["additionalContext"])
+        self.assertIsNone(call(new, "Edit"))   # a new topic near an old slug is not flagged
         ok = self.docs / "2026-10-13-ingest-queue-b.md"
         ok.write_text("---\ntopic: ingest-queue\nstatus: open\ndecision: d\nnext: n\n---\n")
         self.assertIsNone(call(ok))
@@ -226,13 +288,11 @@ class TopicHeads(unittest.TestCase):
         self.assertEqual(install_v3.install_global(self.vault, self.state, **kw)["status"], "unchanged")
         hooks = json.loads(first)["hooks"]
         jit = [(e, g.get("matcher")) for e, gs in hooks.items() for g in gs for h in g["hooks"] if "memrove_v3_jit.py" in h["command"]]
-        self.assertEqual(sorted(jit, key=str), sorted([("SubagentStart", None), ("PreToolUse", "AskUserQuestion"), ("PostToolUse", "Write|Edit|MultiEdit"),
-                                                       ("PreToolUse", "Bash|Agent|Monitor")], key=str))
+        self.assertEqual(sorted(jit, key=str), sorted([("SubagentStart", None), ("PreToolUse", "AskUserQuestion"), ("PreToolUse", "Bash|Agent|Monitor|Write"), ("PostToolUse", "Write|Edit|MultiEdit")], key=str))
         sel = {(e, g.get("matcher")): g["hooks"][0] for e, gs in hooks.items() for g in gs if "memrove_v3_jit.py" in g["hooks"][0]["command"]}
-        for key, timeout in ((("SubagentStart", None), 12), (("PreToolUse", "Bash|Agent|Monitor"), 3)):  # the live Haiku selector entries
-            self.assertTrue(sel[key]["command"].startswith("MEMROVE_SELECTOR=1 MEMROVE_SELECTOR_WAIT=9 "))
-            self.assertEqual(sel[key]["timeout"], timeout)
-        self.assertFalse(sel[("PreToolUse", "AskUserQuestion")]["command"].startswith("MEMROVE"))
+        self.assertEqual(sel[("PreToolUse", "Bash|Agent|Monitor|Write")]["timeout"], 3)
+        self.assertEqual(sel[("SubagentStart", None)]["timeout"], 12)   # the selector stays opt-in through its env: no env on any entry
+        self.assertFalse([k for k, h in sel.items() if h["command"].startswith("MEMROVE")])
         self.assertEqual(len(hooks["SubagentStart"]), 2)  # the foreign entry stays
         install_v3.install_global(self.vault, self.state, uninstall=True, **kw)
         self.assertNotIn("memrove", settings.read_text())
@@ -248,7 +308,7 @@ class TopicHeads(unittest.TestCase):
         env = dict(self.env, MEMROVE_HEADS="0")
         with mock.patch.dict(os.environ, {"MEMROVE_HEADS": "0"}):
             self.assertEqual(H.heads(self.state, "myproj"), ([], {}))
-            self.assertEqual((H.render(self.state, "myproj"), H.topics(self.state, "myproj"), H.match(self.state, "a")), ([], [], []))
+            self.assertEqual((H.render(self.state, "myproj"), H.match(self.state, "a")), ([], []))
             self.assertNotIn("heads", hook.session_start(self.state, {"source": "startup", "cwd": str(self.proj)}, self.vault)[0])
         on = subprocess.run([sys.executable, str(ROOT / "scripts/memrove_v3.py"), "--vault", str(self.vault), "--state", str(self.state), "project", "myproj"], env=self.env, capture_output=True, text=True).stdout
         off = subprocess.run([sys.executable, str(ROOT / "scripts/memrove_v3.py"), "--vault", str(self.vault), "--state", str(self.state), "project", "myproj"], env=env, capture_output=True, text=True).stdout

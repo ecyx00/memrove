@@ -9,8 +9,11 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
+import time
 import uuid
 
+from memrove_v3 import RevisionConflict
 from memrove_v3_secrets import PATTERNS
 
 MAX_FIRST_READ = 8 * 1024 * 1024
@@ -242,6 +245,93 @@ def count_used(engine, sid, recs):
         return 0  # measurement never costs the capture
 
 
+MAX_CONFLICTS = 3  # runs that meet a RevisionConflict on the same write before the cursor moves on
+
+
+def _save(state_file, saved):
+    tmp = state_file.with_name(state_file.name + "." + uuid.uuid4().hex + ".tmp")
+    tmp.write_text(json.dumps(saved, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, state_file)
+
+
+MAX_CONFLICT_ROWS = 200  # the cap of capture-conflicts.jsonl applies to rows whose text reached the store; an unresolved row is the only copy of the owner's text and is never dropped
+
+
+def _in_store(engine, lines):
+    """The conflict rows whose text reached the store: a record with the row's id holds the row's text. An id alone is not enough, since a RevisionConflict
+    means that id already exists with other content. A store that cannot be read answers none: the rows then count as unresolved and stay. -> set of lines"""
+    rows = [(x, json.loads(x)) for x in lines if _row_id(x)]
+    try:
+        with engine.store._connect() as db:
+            return {x for x, r in rows if isinstance(r.get("text"), str) and db.execute(
+                "SELECT 1 FROM records WHERE id=? AND instr(coalesce(json_extract(payload,'$.text'),''), ?) > 0", (r["id"], r["text"].strip())).fetchone()}
+    except sqlite3.Error:
+        return set()
+
+
+def conflict_status(engine):
+    """-> {rows, unresolved, cap} of capture-conflicts.jsonl, for doctor."""
+    try:
+        lines = (Path(engine.state) / "capture-conflicts.jsonl").read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        lines = []
+    have = _in_store(engine, lines)
+    return {"rows": len(lines), "unresolved": sum(1 for x in lines if x not in have), "cap": MAX_CONFLICT_ROWS}
+
+
+def _row_id(line):
+    try:
+        r = json.loads(line)
+        return r.get("id") if isinstance(r, dict) else None
+    except ValueError:
+        return None  # a torn line has no id: unresolved
+
+
+def _conflict_rows(state, change, stored=None):
+    """Rewrite state/capture-conflicts.jsonl under its lock: change(lines) -> the lines to keep. Over MAX_CONFLICT_ROWS the oldest rows that stored(lines) says reached the store
+    go first; an unresolved row stays even when that leaves the file over the cap. -> lines before - lines after the change."""
+    import memrove_v3_chatlog as chatlog
+    path = Path(state) / "capture-conflicts.jsonl"
+    with chatlog.lock(state, wait=True, name="capture-conflicts.lock") as got:
+        if not got:
+            raise OSError("capture-conflicts.lock not acquired")
+        try:
+            old = path.read_text(encoding="utf-8").splitlines()
+        except FileNotFoundError:
+            old = []
+        new = change(old)
+        if stored and len(new) > MAX_CONFLICT_ROWS:
+            have = stored(new)
+            for k in [k for k, x in enumerate(new) if x in have][:len(new) - MAX_CONFLICT_ROWS]:
+                new[k] = None
+            new = [x for x in new if x is not None]
+        if new != old:
+            tmp = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
+            tmp.write_text("".join(x + "\n" for x in new), encoding="utf-8")
+            os.replace(tmp, path)
+    return len(old) - len(new)
+
+
+def forget_conflicts(state, drop):
+    """Hard forget: remove every row of capture-conflicts.jsonl that drop(row) accepts (row = the JSON object; a torn line is {"text": the line}). -> rows removed"""
+    def row(line):
+        try:
+            r = json.loads(line)
+            return r if isinstance(r, dict) else {"text": line}
+        except ValueError:
+            return {"text": line}
+    return _conflict_rows(state, lambda lines: [x for x in lines if not drop(row(x))])
+
+
+def _give_up(engine, sid, stuck, project=None, agent=None):
+    """A write that met a RevisionConflict MAX_CONFLICTS runs in a row: keep its text in state/capture-conflicts.jsonl (the cursor moves past it) and put the ids
+    into the queue's last_error, which doctor and the SessionStart warning show. The rows carry id, session, project and agent so a hard forget by id, text or scope finds them."""
+    rows = [json.dumps({"at": time.time(), "session": sid, "project": project, "agent": agent, "id": rid, "text": text}, ensure_ascii=False) for rid, text in stuck.items()]
+    _conflict_rows(engine.state, lambda lines: lines + rows, lambda lines: _in_store(engine, lines))
+    import memrove_v3_queue as queue
+    queue.record_error(engine.state, "capture", RuntimeError(f"RevisionConflict {MAX_CONFLICTS}x, skipped: {', '.join(stuck)} (text in capture-conflicts.jsonl)"))
+
+
 def run(engine, event):
     """One queued event with transcript_path -> number of records written. Never raises on a bad transcript."""
     tp, sid = event.get("transcript_path"), event.get("session")
@@ -260,6 +350,7 @@ def run(engine, event):
     import memrove_v3_access as access
     agent, policy = access.harness_agent(event.get("harness")), access.load(engine.state)
     if not access.can_write(policy, agent):
+        saved.pop(sid, None)  # re-insert: the cap below keeps the newest 200 keys by position
         saved[sid] = {"cursor": new_cursor, "tasks": cur.get("tasks", {})}  # skip what was read, so the next trigger does not re-read it
         tmp = state_file.with_name(state_file.name + "." + uuid.uuid4().hex + ".tmp")
         tmp.write_text(json.dumps(dict(list(saved.items())[-200:]), ensure_ascii=False), encoding="utf-8")
@@ -277,7 +368,7 @@ def run(engine, event):
             quotes.extend((typ, q, prev, context_window(owners, last_a, " ".join(t.split()), cwd)) for typ, q in capture(t))
             prev = t
             owners.append(" ".join(t.split()))
-    written = 0
+    written, blocked = 0, {}  # blocked: id -> text of a write that met a RevisionConflict (a journal entry a killed write left, a readback mismatch); the cursor stays so the text is read again
     today = date.today().isoformat()
     base = {"project": project, "session": sid, "verified_by": "user_quote", "status": "active", "origin_type": "user_explicit", "confidence": 1.0,
             "extractor_version": EXTRACTOR_VERSION, "valid_from": today}
@@ -303,9 +394,11 @@ def run(engine, event):
                 from memrove_v3_projections import update_record
                 for oid in old:
                     update_record(engine, oid, {"valid_to": today})
+        except RevisionConflict:
+            blocked[rid] = quote
         except ValueError:
             pass  # same quote already captured (source exists) or rejected by validation
-    for k, (subject, status) in tasks.items():
+    for k, (subject, status) in ({} if event.get("quotes_only") else tasks).items():   # quotes_only: the history import takes the owner's words, not years-old open tasks
         if status in ("completed", "done", "cancelled") or not subject.strip() or has_secret(subject):
             continue
         tid = "t-" + _sha(project + subject, 16)
@@ -313,20 +406,30 @@ def run(engine, event):
             engine.task_create(f"tasks/{tid}.md", subject, {"id": tid, "title": subject[:120], "owner": "user", "project": project, "session": sid,
                                                             "status": "active" if status == "in_progress" else "inbox"})
             written += 1
+        except RevisionConflict:
+            blocked[tid] = subject
         except ValueError:
             pass
-    if files:
+    if files and not event.get("quotes_only"):
         rid = f"s-{sid[:12]}-{cur['cursor']}"
         body = "Files touched in session:\n" + "\n".join("- " + f for f in files[-60:])
         try:
             engine.note_create(f"notes/captured/{rid}.md", body, dict(base, id=rid, kind="session", files=files[-60:]))
             written += 1
+        except RevisionConflict:
+            blocked[rid] = body
         except ValueError:
             pass
+    if blocked:
+        counts = {k: cur.get("conflicts", {}).get(k, 0) + 1 for k in blocked}
+        if max(counts.values()) < MAX_CONFLICTS:
+            saved[sid] = dict(cur, conflicts=counts)  # no cursor move: a retry finds the finished writes as "source exists" and writes only what is missing
+            _save(state_file, saved)
+            return written
+        _give_up(engine, sid, blocked, project, agent)  # one write met a conflict again and again: move on with the cursor, every blocked text is kept apart
+    saved.pop(sid, None)
     saved[sid] = {"cursor": new_cursor, "tasks": tasks}
     for old in list(saved)[:-200]:
         saved.pop(old)
-    tmp = state_file.with_name(state_file.name + "." + uuid.uuid4().hex + ".tmp")
-    tmp.write_text(json.dumps(saved, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, state_file)
+    _save(state_file, saved)
     return written

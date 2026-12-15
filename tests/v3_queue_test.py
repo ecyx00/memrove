@@ -30,11 +30,25 @@ class QueueTest(base.Base):
     def runner(self, system, payload, vault=None):
         self.calls.append(('j2', payload))
         if 'POISON' in payload:
-            return None, 0.0, 'boom'
+            return 'no json here', 0.0, None   # the model answered, unusably: a verdict on the text (an outage is retried, see v3_write_pipeline_test)
         return json.dumps(GOOD), 0.0006, None
 
     def run_jobs(self, events):
         return llm.run_jobs(self.engine, self.vault, self.state, events, str(self.root))
+
+    def test_a_switch_with_a_junk_value_is_off_and_only_a_missing_key_takes_the_default(self):   # audit D4
+        cfg = self.state / 'llm-config.json'
+        self.assertTrue(queue.flag(self.state, 'j2_records', True))   # no file: the default
+        cfg.write_text('{"other": 1}', encoding='utf-8')
+        self.assertTrue(queue.flag(self.state, 'j2_records', True))   # no key: the default
+        for raw in ('{"j2_records": false}', '{"j2_records": "false"}', '{"j2_records": 0}', '{"j2_records": null}', '{"j2_records": fal', '[]'):
+            cfg.write_text(raw, encoding='utf-8')
+            self.assertFalse(queue.flag(self.state, 'j2_records', True), raw)
+        self.assertEqual(queue.status(self.state)['last_error']['where'], 'flag')   # junk is reported, not silent
+        cfg.write_text('{"j2_records": true, "card_job": "true"}', encoding='utf-8')
+        self.assertEqual((queue.flag(self.state, 'j2_records', True), queue.flag(self.state, 'card_job')), (True, False))   # a default-off switch is on only for true
+        cfg.write_text('{"card_job": ', encoding='utf-8')
+        self.assertFalse(queue.flag(self.state, 'card_job'))
 
     def test_poison_window_is_quarantined_and_later_sessions_run(self):
         bad, good = self.transcript('sBad', 'POISON'), self.transcript('sGood')
@@ -54,12 +68,12 @@ class QueueTest(base.Base):
 
     def test_session_end_while_lock_held_is_queued_not_dropped(self):
         tp = self.transcript('sLock')
-        (self.state / 'llm.lock').write_text('')
+        held = llm._locked(self.state)   # a worker is running
         out = self.run_jobs([self.ev('sLock', tp, time.time())])
         self.assertEqual(out.get('deferred'), 'worker-running')
         self.assertEqual(self.calls, [])
         self.assertEqual(queue.status(self.state)['pending'], 1)
-        (self.state / 'llm.lock').unlink()
+        held.release()
         self.run_jobs([{'event': 'Stop', 'session': 'other', 'at': time.time()}])  # any later worker run drains it
         self.assertTrue(any('sLock' in p for _, p in self.calls))
         self.assertEqual(queue.status(self.state)['pending'], 0)

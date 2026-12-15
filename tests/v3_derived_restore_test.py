@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+from frame_util import unframe
 import tempfile
 import unittest
 
@@ -99,7 +100,7 @@ class RestoreTest(Base):
         r = subprocess.run([sys.executable, str(ROOT / 'scripts/memrove_v3.py'), '--vault', str(vault), '--state', str(state), *args],
                            capture_output=True, text=True, encoding='utf-8', env=inherited_env(MEMROVE_READER='local'))
         self.assertEqual(r.returncode, 0, r.stderr)
-        return json.loads(r.stdout)
+        return json.loads(unframe(r.stdout))
 
     def test_backup_wipe_restore_then_real_cycle(self):
         # populated: a decision quote, a lesson with an assessment, a user-deleted note (tombstone)
@@ -199,7 +200,7 @@ class RestoreTest(Base):
             r = subprocess.run([sys.executable, str(ROOT / 'scripts/memrove_v3.py'), '--vault', str(self.vault), '--state', str(self.state), *a],
                                capture_output=True, text=True, encoding='utf-8', env=inherited_env(MEMROVE_READER='local'))
             self.assertEqual(r.returncode, 0, r.stderr)
-            return r.stdout
+            return unframe(r.stdout)
         out = run('search', '--records', '--compact', 'android desteği').splitlines()[0]
         self.assertRegex(out, r'^#\S+ \[[^\[\]·]+ · [^\[\]·]* · (you|inferred)\] \w+: ')
         self.assertNotIn('other project', out)

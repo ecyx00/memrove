@@ -13,14 +13,19 @@ import re
 import sqlite3
 import time
 
+from memrove_v3_kinds import NON_SERVABLE
+
 CAP = 6000          # bytes of the whole block, session and subagent alike: a rule works only in context, so the cap guards a runaway count, it does not ration rules (3000 left 7-20 rules of a busy project out)
 MAX_WORDS, MAX_CHARS = 40, 200
 TURKISH = re.compile("[çğıöşüÇĞİÖŞÜ]")
 BARE = re.compile(r"^(?:don'?t|do|no|never|always|not|stop|avoid)\b", re.I)   # an imperative or a negation has no subject
 KINDS = ("preference", "decision", "rejected")
+NOT_LIVE = NON_SERVABLE   # record statuses a rule is never listed under
 GENERIC = ("", "unknown", ".claude", Path.home().name)   # labels of sessions started in the home directory: no project
 LOADED_MIN = 3   # content words a sentence needs for the duplicate check between rules
 FILLER = frozenset("the a an of to in on is are be and or for with that this it its as at by from do does owner wants want claude when only any all new own must should stay stays will may used use given give personal intelligence".split())
+PREFIX = re.compile(r"^In [^,]+, ")   # the restate step names a project rule "In <project>, ..."; CLAUDE.md lines do not
+SENTENCE = re.compile(r"(?<=[.!?;])\s+(?=[A-Z])")
 HEAD = "Standing rules (owner's own; binding; newest wins):\n"
 
 
@@ -41,7 +46,7 @@ def _own(r):
 
 def _live(r):
     return not (r.get("restate_dup_of") or r.get("unverified") or  # unverified (Core.reflect: the messages do not support it) never becomes a standing rule
- r.get("visibility") == "private" or r.get("verdict") == "reject" or r.get("valid_to") or r.get("status") == "deleted_by_user")
+ r.get("visibility") == "private" or r.get("verdict") == "reject" or r.get("valid_to") or r.get("status") in NOT_LIVE)
 
 
 def _restated(r):
@@ -60,6 +65,11 @@ def _restated(r):
     if scope not in ("global", "project") or (scope == "project" and not proj):
         return None
     return sent, scope, proj
+
+
+def _main_only(r):
+    """True when the rule is about the owner's own conversation with the main session (the owner's mark `rule_audience`, else the restate judgement): a delegated agent cannot act on it."""
+    return (r.get("rule_audience") or (((r.get("assessments") or {}).get("restate") or {}).get("answers") or {}).get("audience")) == "main"
 
 
 def sentence_ok(s):
@@ -83,11 +93,11 @@ def _stem(w):
 
 
 def _words(s):
-    """-> content-word stems, plus NEG when the text negates (a reversal must not match the line it reverses)."""
+    """-> content-word stems in the order of their first use, plus NEG last when the text negates (a reversal must not match the line it reverses)."""
     toks = [t.replace("'", "") for t in re.findall(r"[a-z0-9']+", s.lower().replace("\u2019", "'"))]
-    out = {_stem(t) for t in toks if t not in FILLER and t not in NEGATORS and len(t) > 1}
+    out = list(dict.fromkeys(_stem(t) for t in toks if t not in FILLER and t not in NEGATORS and len(t) > 1))
     if any(t in NEGATORS for t in toks):
-        out.add(NEG)
+        out.append(NEG)
     return out
 
 
@@ -96,8 +106,8 @@ def _flat(s):
     return " ".join(re.sub(r"[\W_]+", " ", str(s).lower()).split())
 
 
-def loaded_text(cwd):
-    """-> the flattened text of the CLAUDE.md files a session in cwd loads: ~/.claude/CLAUDE.md, and CLAUDE.md from cwd up to home."""
+def loaded_lines(cwd):
+    """-> [(from the global CLAUDE.md, content words)] one entry per sentence (an indented continuation joins its line; a sentence apart, so a negation elsewhere in the line does not block a match) of the CLAUDE.md files a session in cwd loads: ~/.claude/CLAUDE.md, and CLAUDE.md from cwd up to home."""
     home, files = Path.home(), [Path.home() / ".claude" / "CLAUDE.md"]
     if cwd:
         d = Path(cwd).expanduser().resolve()
@@ -109,13 +119,19 @@ def loaded_text(cwd):
     out = []
     for f in dict.fromkeys(files):
         try:
-            out.append(_flat(f.read_text()))
+            lines = []
+            for ln in f.read_text().splitlines():
+                if lines and ln[:1].isspace() and ln.strip():
+                    lines[-1] += " " + ln
+                else:
+                    lines.append(ln)
         except OSError:
-            pass
-    return " " + " ".join(out) + " "
+            continue
+        out += [(f == files[0], _words(sent)) for ln in lines for sent in SENTENCE.split(ln) if sent.strip()]
+    return out
 
 
-def rules(state, project=None, global_only=False, cwd=None, dropped=None):
+def rules(state, project=None, global_only=False, cwd=None, dropped=None, agents=False):
     """-> [(when, project_tag, sentence, id)]: project and global rules take turns, most-repeated then newest first. Duplicates and reversals are marked by the restate step (restate_dup_of)."""
     path = Path(state) / "memory.sqlite3"
     db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2)
@@ -142,18 +158,19 @@ def rules(state, project=None, global_only=False, cwd=None, dropped=None):
                 _, scope, proj = _restated(old)
                 r["rule_scope"] = "global" if scope == "global" else proj
     rows = [(r, _restated(r)) for r in rows if _own(r) and _live(r)]
-    rows = [(r, x) for r, x in rows if x]
+    rows = [(r, x) for r, x in rows if x and not (agents and _main_only(r))]   # agents: the form a delegated agent gets
     gone = {s for r, _ in rows for s in _ids(r.get("supersedes"))}   # a correction hides the old rule only once it is itself a restated rule: a pending one would leave a gap
-    # global: scope global; a project rule only for a session of that project (never in the subagent form)
+    # global: scope global; a project rule only for a session of that project (the cwd's project, also in the subagent form)
     mine = [(r, x) for r, x in rows if r["id"] not in gone and (x[1] == "global" or (not global_only and project and _norm(x[2]) == _norm(project)))]
     # project rules and global rules take turns, each list ordered by how often the owner said the rule, then newest first:
     # a project rule is delivered nowhere else, a global one reaches every session
     mine.sort(key=lambda t: (-said.get(t[0]["id"], 0), _neg(_when(t[0]))))
     lists = [[t for t in mine if t[1][1] != "global"], [t for t in mine if t[1][1] == "global"]]
     order = [t for pair in zip_longest(*lists) for t in pair if t]
-    if cwd:   # a rule whose normalized text sits whole in a loaded CLAUDE.md needs no second push; its id goes to `dropped`
-        text = loaded_text(cwd)
-        gone_ids = [t for t in order if f" {_flat(t[1][0])} " in text]
+    if cwd:   # a rule whose content words all sit in one loaded CLAUDE.md line needs no second push (a global rule: only in the global file); its id goes to `dropped`
+        lines = loaded_lines(cwd)
+        covered = lambda t: any(_within(_words(PREFIX.sub("", t[1][0])), ln) for g, ln in lines if g or t[1][1] != "global")
+        gone_ids = [t for t in order if covered(t)]
         order = [t for t in order if t not in gone_ids]
         if dropped is not None:
             dropped.extend(t[0]["id"] for t in gone_ids)
@@ -170,8 +187,9 @@ def rules(state, project=None, global_only=False, cwd=None, dropped=None):
 
 
 def _within(a, b):
-    """a says nothing b does not: every content word of a is in b, both negate or neither does. A one-word swap (Sonnet for Opus, 4B for 9B) is a different rule, so overlap ratios are not used."""
-    return (NEG in a) == (NEG in b) and len(a - {NEG}) >= LOADED_MIN and a <= b
+    """a says nothing b does not: the content words of a are in b in the same order (a swapped order is another rule: "review before commit" is not "commit before review"), both negate or neither does. A one-word swap (Sonnet for Opus, 4B for 9B) is a different rule, so overlap ratios are not used."""
+    xs, it = [w for w in a if w != NEG], iter(w for w in b if w != NEG)
+    return (NEG in a) == (NEG in b) and len(xs) >= LOADED_MIN and all(w in it for w in xs)
 
 
 def _neg(when):
@@ -189,7 +207,7 @@ def block(state, project=None, global_only=False, cap=None, cwd=None, ids=None):
         items = rules(state, project, global_only, cwd, dropped)
     except Exception:
         return ""
-    if dropped:   # audit trail: every dropped rule has an exact normalized match in CLAUDE.md
+    if dropped:   # audit trail: every dropped rule has its content words in one CLAUDE.md line
         try:
             with open(Path(state) / "rules-dropped.jsonl", "a", encoding="utf-8") as f:
                 f.write(json.dumps({"ts": round(time.time(), 3), "ids": dropped}) + "\n")
@@ -218,12 +236,13 @@ def left_out(state, project=None, cwd=None):
     return [(i, tag, rule) for _, tag, rule, i in rules(state, project, cwd=cwd)[shown:]]
 
 
-def short_block(state, n=8, ids=None):
-    """The subagent form of the standing rules: the n most-repeated/newest global rules only (project rules reach an agent through recall). '' when off or on any error."""
+def short_block(state, n=8, ids=None, cwd=None, project=None):
+    """The subagent form of the standing rules: the n most-repeated/newest rules, global and those of the cwd's project, without the main-only ones, and without what its CLAUDE.md files already say (read from cwd). project: the repo the agent's brief names, else the cwd's. '' when off or on any error."""
     if os.environ.get("MEMROVE_RULES") == "0":
         return ""
     try:
-        items = rules(state, None, global_only=True)[:n]
+        from memrove_v3_project import project_name
+        items = rules(state, project or (project_name(cwd, state) if cwd else None), cwd=cwd, agents=True)[:n]
     except Exception:
         return ""
     if ids is not None:

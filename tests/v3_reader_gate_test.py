@@ -8,6 +8,7 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import sys
+from frame_util import unframe
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -67,8 +68,10 @@ class CliReaderTest(Base):
 
     def run_cli(self, *argv, **env):
         base = {k: v for k, v in os.environ.items() if k not in OWNER_KEYS}
-        return subprocess.run([sys.executable, str(CLI), "--vault", str(self.vault), "--state", str(self.state), *argv],
-                              text=True, capture_output=True, env={**base, **env}, timeout=60)
+        p = subprocess.run([sys.executable, str(CLI), "--vault", str(self.vault), "--state", str(self.state), *argv],
+                           text=True, capture_output=True, env={**base, **env}, timeout=60)
+        p.stdout = unframe(p.stdout)
+        return p
 
     def test_free_reader_show_refuses_blocked_records(self):
         self.assertEqual(self.run_cli("show", "obs-open").returncode, 0)
@@ -92,8 +95,8 @@ class CliReaderTest(Base):
         self.assertNotIn("private rule", text)
         self.engine.note_create("notes/observed/acme.md", "private widget pricing tables stay secret forever", {"id": "obs-acme", "kind": "decision", "project": "acme", "egress": "device_only"})
         said = "widget pricing tables stay secret forever and ever"
-        self.assertIn("neighbour rec:obs-acme", self.run_cli("remember", said, "--kind", "decision", "--project", "acme", MEMROVE_READER="local").stderr)   # the nudge fires for the owner
-        r = self.run_cli("remember", said + " again", "--kind", "decision", "--project", "acme")
+        self.assertIn("neighbour rec:obs-acme", self.run_cli("remember", said, "--kind", "decision", "--project", "acme", "--rests-on", "none", MEMROVE_READER="local").stderr)   # the nudge fires for the owner
+        r = self.run_cli("remember", said + " again", "--kind", "decision", "--project", "acme", "--rests-on", "none")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn("private widget", r.stdout + r.stderr)
 
@@ -141,6 +144,8 @@ class CliReaderTest(Base):
         mod = cli_module()
         self.engine.note_create("notes/observed/new.md", "newer open rule about widgets", {"id": "obs-new", "kind": "decision", "egress": "external_ok"})
         row = "rec:obs-open|2026-11-03|decision [replaced by rec:obs-new] [replaced by rec:obs-closed]|open rule"   # a topic head and a graph edge both replace it
+        import gc
+        gc.collect()   # connections other code left open warn when collected: not inside the patched stderr below
         for env, expect in (("free", "rec:obs-open|2026-11-03|decision [replaced by rec:obs-new] [replaced]|open rule"), ("local", row)):
             out = io.StringIO()
             args = mock.Mock(query="open", limit=None, since=None, until=None, history=False, json=False, records=False, visible=mod._record_check(self.state, "free") if env == "free" else None)

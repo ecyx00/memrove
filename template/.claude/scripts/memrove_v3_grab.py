@@ -12,8 +12,10 @@ A processed card becomes a snapshot under wiki/_sources/snap/<slug>/, a catalog 
 Card id = file stem = YYYY-MM-DD-slug; `[grab:<id>]` in a wiki page cites it.
 """
 import argparse
+from contextlib import contextmanager
 import functools
 from datetime import datetime, timedelta
+import hashlib
 import ipaddress
 import json
 import os
@@ -179,7 +181,8 @@ def read_card(path):
         match = re.match(r'^([A-Za-z_][\w-]*):\s?(.*)$', line)
         if match:
             meta[match.group(1)] = _value(match.group(2))
-    return meta, text[end + 4:].lstrip('\n')
+    rest = text[end + 4:]
+    return meta, rest[2:] if rest.startswith('\n\n') else rest.lstrip('\n')  # _dump's one blank line only: a thought's own leading newlines stay
 
 
 def _dump(meta, body):
@@ -214,6 +217,27 @@ def write_card(path, meta, body):
     with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as handle:
         handle.write(_dump(meta, body))
     os.replace(temp, path)
+
+
+@contextmanager
+def _locked(folder):
+    """One lock per card folder for every read-modify-write of a card or of .groups.json, so parallel captures, a recapture during
+    `process` and a group edit never lose each other's update. Not reentrant: never nest it. The OS frees it when the process dies."""
+    import memrove_v3_chatlog as chatlog
+    Path(folder).mkdir(parents=True, exist_ok=True)
+    with chatlog.lock(None, wait=True, path=Path(folder) / '.grab.lock') as held:
+        if not held:
+            raise OSError('could not lock ' + str(folder))
+        yield
+
+
+def _amend(path, edit):
+    """Re-read the card under the lock, apply edit(meta, body) -> (meta, body) to what is on disk now, and write it: a capture that
+    landed after the caller read the card is kept."""
+    with _locked(Path(path).parent):
+        meta, body = read_card(path)
+        meta, body = edit(meta, body)
+        write_card(path, meta, body)
 
 
 def cards(vault):
@@ -259,12 +283,14 @@ def pending(vault):
 
 
 def _unique(path):
+    """A free name next to `path`. A name an archived card holds is taken too: its id must never be reused. Call under _locked."""
     path = Path(path)
-    if not path.exists():
+    taken = lambda p: p.exists() or (p.parent / ARCHIVE / p.name).exists()
+    if not taken(path):
         return path
     for number in range(2, 1000):
         candidate = path.with_name(path.stem + '-' + str(number) + path.suffix)
-        if not candidate.exists():
+        if not taken(candidate):
             return candidate
     raise ValueError('Too many files with the same name: ' + path.name)
 
@@ -294,10 +320,21 @@ def group_list(raw):
     return found
 
 
-def _group_store(vault):
+def _group_store(vault, strict=False):
+    """strict (before a write): a file that cannot be read raises, and one that is not JSON is set aside as .bad, so a write never
+    replaces known groups with an empty store. A reader (the popup list) gets an empty store instead."""
+    path = inbox(vault) / GROUP_FILE
     try:
-        data = json.loads((inbox(vault) / GROUP_FILE).read_text(encoding='utf-8'))
-    except (OSError, ValueError):
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        data = {}
+    except OSError:
+        if strict:
+            raise
+        data = {}
+    except ValueError:
+        if strict:
+            os.replace(path, path.with_name(path.name + '.bad'))
         data = {}
     data = data if isinstance(data, dict) else {}
     return {'groups': data.get('groups') if isinstance(data.get('groups'), dict) else {},
@@ -330,11 +367,12 @@ def group_create(vault, raw):
     name = group_name(raw)
     if not name:
         raise ValueError('The group name cannot be empty.')
-    store = _group_store(vault)
-    existing = next((known for known in store['groups'] if fold(known) == fold(name)), None)
-    if existing is None:
-        store['groups'][name] = now().isoformat(timespec='seconds')
-        _group_write(vault, store)
+    with _locked(inbox(vault)):
+        store = _group_store(vault, strict=True)
+        existing = next((known for known in store['groups'] if fold(known) == fold(name)), None)
+        if existing is None:
+            store['groups'][name] = now().isoformat(timespec='seconds')
+            _group_write(vault, store)
     return existing or name
 
 
@@ -372,8 +410,8 @@ def set_reason(vault, names):
 
 def _group_use(vault, names, typed_why):
     """Record a capture with these groups. A typed reason is stored as the set's reason as written; an empty one falls back to
-    the set's fresh reason. Returns (names in their known spelling, the reason to use)."""
-    store = _group_store(vault)
+    the set's fresh reason. Returns (names in their known spelling, the reason to use). Call under _locked (capture does)."""
+    store = _group_store(vault, strict=True)
     spelling = {fold(name): name for name in store['groups']}
     names = [spelling.get(fold(name), name) for name in names]
     key = _set_key(names)
@@ -392,7 +430,13 @@ def _stamp_fresh(entry):
     return _fresh(entry.get('last'))
 
 
-def capture(vault, url=None, text=None, files=(), why='', app=None, title=None, tool='desktop', image=None, groups=None, open=False, thought=False):
+def capture(vault, *args, **kwargs):
+    """_capture under the card lock: the name check, the URL check and the write are one step, so parallel captures lose nothing."""
+    with _locked(inbox(vault)):
+        return _capture(vault, *args, **kwargs)
+
+
+def _capture(vault, url=None, text=None, files=(), why='', app=None, title=None, tool='desktop', image=None, groups=None, open=False, thought=False):
     """Write one card; a repeated URL only gains the new reason. No network. `image` = PNG bytes (clipboard screenshot): the card
     is source_kind image, private, and the PNG sits under FILES next to it. `groups` (a list) puts the card in those groups
     (front matter `groups`). An empty `why` falls back to the reason last used with exactly that set within 60 minutes, else stays
@@ -418,7 +462,7 @@ def capture(vault, url=None, text=None, files=(), why='', app=None, title=None, 
         why = why or shared
     if url:
         key = canonical(url)
-        for card in cards(vault):
+        for card, archived in _all_cards(vault):  # an archived card is the same capture: it comes back to the inbox, no second card
             if card['meta'].get('url') and canonical(card['meta']['url']) == key:
                 body = card['body'].rstrip()
                 addition = '\n\n## Captured again (' + stamp.strftime('%Y-%m-%d %H:%M') + ')\n' + (why or '_(no reason given)_')
@@ -426,7 +470,18 @@ def capture(vault, url=None, text=None, files=(), why='', app=None, title=None, 
                     addition += '\n\n' + _quote(text)
                 if names:
                     card['meta']['groups'] = group_list(list(card['meta'].get('groups') or []) + names)
-                write_card(card['path'], card['meta'], body + addition)
+                if card['meta'].get('status') in ('processed', 'extracted', 'error'):  # new text: the card goes through `process` again
+                    card['meta']['status'] = 'pending'
+                    card['meta'].pop('error', None)
+                if archived:
+                    card['meta'].pop('shown', None)  # it must be shown in a status again before it can be archived again
+                    path = folder / card['path'].name
+                    os.replace(card['path'], path)  # move first, then rewrite in place: a crash between leaves one copy (the card, un-archived), never two
+                    write_card(path, card['meta'], body + addition)
+                    card['path'] = path
+                    _set_card_paths(vault, {card['id']: INBOX + '/' + card['path'].name})  # the catalog said archive/
+                else:
+                    write_card(card['path'], card['meta'], body + addition)
                 return {'status': 'existing_card_added', 'id': card['id'], 'path': str(card['path'].relative_to(vault))}
     kind = 'thought' if thought else 'image' if image else kind_of(url, files, app)
     if thought:
@@ -495,7 +550,7 @@ def close_loop(vault, card_id):
     if not is_open(meta):
         raise ValueError('This card is not an open loop: ' + card['id'])
     meta['closed'] = now().isoformat(timespec='seconds')
-    write_card(card['path'], meta, card['body'])
+    _amend(card['path'], lambda fresh, body: ({**fresh, 'closed': meta['closed']}, body))
     return {'status': 'closed', 'id': card['id'], 'closed': meta['closed']}
 
 
@@ -830,7 +885,8 @@ def finish(vault, card_id, sources=(), summary=None, target=None):
     meta.update(status='processed', processed=now().isoformat(timespec='seconds'))
     _set_target(meta, target)
     addition = '\n\n## Processed\n\n' + ((summary.strip() + '\n\n') if summary else '') + '\n'.join(links or ['_(no info note)_'])
-    write_card(card['path'], meta, body + addition)
+    changed = {k: v for k, v in meta.items() if card['meta'].get(k) != v}
+    _amend(card['path'], lambda fresh, fbody: ({**fresh, **changed}, fbody.rstrip() + addition))
     return {'status': 'processed', 'id': card['id'], 'info': sources}
 
 
@@ -1367,7 +1423,7 @@ def panel_reply(vault, context, raw, request):
                              title=context.get('title') if url else None, groups=groups, open=open)
     except Exception as exc:
         return {'error': str(exc)[:200]}, None
-    if result.get('status') == 'captured' and source is not None:
+    if result.get('status') in ('captured', 'existing_card_added') and source is not None:
         spawn_process(vault, result['id'])  # detached: the panel never waits for the network
     return {'ok': True}, result
 
@@ -2103,7 +2159,7 @@ def popup(vault, context=None):
         except Exception as exc:
             say('Save_failed: ' + str(exc), P['error'])
             return 'break'
-        if result.get('status') == 'captured' and not thought:
+        if result.get('status') in ('captured', 'existing_card_added') and not thought:
             spawn_process(vault, result['id'])  # detached: the popup never waits for the network
         entry.configure(state='disabled', disabledbackground=P['bg'], disabledforeground=P['muted'])
         say('Saved', P['ok'])
@@ -2418,20 +2474,44 @@ def _reason(body):
     return '' if text.startswith('_(no reason given)_') else text
 
 
+SNAP_CLAIM = '.claim'  # inside a snapshot dir that is being written; removed before SNAPSHOT.json
+
+
 def _snapshot_slug(vault, wanted, card_id):
-    """A slug whose snapshot dir is free or already this card's (a second `process` rewrites it)."""
+    """Claim a snapshot dir for this card and return its slug. mkdir is the atomic claim, so two cards of one title never share a
+    slug; a dir is this card's when its SNAPSHOT.json (or, until that is written, its .claim file) names the card, and a second
+    `process` empties and rewrites it. A dir nobody names is skipped, never reused."""
     import memrove_v3_sources as sources
     for number in range(1, 100):
         name = wanted if number == 1 else wanted + '-' + str(number)
-        meta = sources.snap_dir(vault, name) / sources.SNAP_META
-        if not meta.is_file():
-            return name
+        dest = sources.snap_dir(vault, name)
+        fresh = True
         try:
-            if json.loads(meta.read_text(encoding='utf-8')).get('card') == card_id:
-                return name
-        except ValueError:
-            pass
+            dest.mkdir(parents=True)
+        except FileExistsError:
+            fresh, owner = False, None
+            for marker, read in ((sources.SNAP_META, lambda t: json.loads(t).get('card')), (SNAP_CLAIM, str)):
+                try:
+                    owner = read((dest / marker).read_text(encoding='utf-8'))
+                    break
+                except (OSError, ValueError):
+                    pass
+            if owner != card_id:
+                continue
+        try:
+            sources.hold_claim(dest, card_id)  # locked until process_card is done (sources.release_claim): the OS frees it if this process dies
+        except BlockingIOError:  # a live process holds this dir (this card's other run too): never emptied under it, next name
+            continue
+        if not fresh:  # emptied only while the lock is ours; the locked .claim itself stays
+            for child in dest.iterdir():
+                if child.name != SNAP_CLAIM:
+                    shutil.rmtree(child) if child.is_dir() and not child.is_symlink() else child.unlink()
+        return name
     raise ValueError('too many snapshots named ' + wanted)
+
+
+def _plain(body):
+    return LINKS_BLOCK.sub('', body).strip()
 
 
 def process_card(vault, card, found, allow_audio=False, fetch=None, note=None, target=None):
@@ -2448,11 +2528,15 @@ def process_card(vault, card, found, allow_audio=False, fetch=None, note=None, t
     route, ident = (None, None) if private else classify(url)
     if route:
         slug_name = snap_slug(ident)
+        for number in range(2, 100):  # a text card is writing snap/<slug> (its live .claim; a crashed card's old one does not count): this repo takes the next free name
+            if not sources.claimed(sources.snap_dir(vault, slug_name)):
+                break
+            slug_name = snap_slug(ident) + '-' + str(number)
         dest = sources.snap_dir(vault, slug_name)
         if not (dest / sources.SNAP_META).is_file():
             fetch(vault, route, ident, slug_name)
             snap_meta = json.loads((dest / sources.SNAP_META).read_text(encoding='utf-8'))
-            snap_meta['card'] = card_id
+            snap_meta.setdefault('card', card_id)  # a fetch that lost the race to another card of this repo keeps the winner's card
             (dest / sources.SNAP_META).write_text(json.dumps(snap_meta, indent=1) + '\n', encoding='utf-8')
         method = 'sources-' + route
         title = meta.get('title') if meta.get('title') and not str(meta['title']).startswith('http') else ident
@@ -2470,22 +2554,23 @@ def process_card(vault, card, found, allow_audio=False, fetch=None, note=None, t
                 'extracted: ' + json.dumps(now().isoformat(timespec='seconds')), 'visibility: private', '---', '']
         raw.write_text('\n'.join(head) + text.strip() + '\n', encoding='utf-8', newline='\n')
         slug_name = _snapshot_slug(vault, slug(title) if title != card_id else card_id, card_id)
-        dest = sources.snap_dir(vault, slug_name)
-        if dest.exists():
-            shutil.rmtree(dest)
-        dest.mkdir(parents=True)
-        page = '# ' + title + '\n\n'
-        if kind == 'image':
-            image = next(Path(vault) / link for link in re.findall(r'\[\[([^\]]+)\]\]', _section(body, 'Files')) if link.lower().endswith('.png'))
-            shutil.copy2(image, dest / 'image.png')
-            page += '![](image.png)\n\n## OCR\n\n' + (text.strip() or '_(no text recognized)_') + '\n'
-        else:
-            page += text.strip() + '\n'
-        (dest / 'page.md').write_text(page, encoding='utf-8', newline='\n')
-        snap = {'kind': CATALOG_KIND.get(kind, 'article'), 'url': url, 'card': card_id, 'method': method}
-        if private:
-            snap['visibility'] = 'private'
-        sources._finish(dest, snap)
+        dest = sources.snap_dir(vault, slug_name)  # claimed and emptied by _snapshot_slug
+        try:
+            page = '# ' + title + '\n\n'
+            if kind == 'image':
+                image = next(Path(vault) / link for link in re.findall(r'\[\[([^\]]+)\]\]', _section(body, 'Files')) if link.lower().endswith('.png'))
+                shutil.copy2(image, dest / 'image.png')
+                page += '![](image.png)\n\n## OCR\n\n' + (text.strip() or '_(no text recognized)_') + '\n'
+            else:
+                page += text.strip() + '\n'
+            (dest / 'page.md').write_text(page, encoding='utf-8', newline='\n')
+            snap = {'kind': CATALOG_KIND.get(kind, 'article'), 'url': url, 'card': card_id, 'method': method}
+            if private:
+                snap['visibility'] = 'private'
+            sources._finish(dest, snap)  # the claim is held until SNAPSHOT.json is there: no repo card replaces the dir in between
+            (dest / SNAP_CLAIM).unlink(missing_ok=True)
+        finally:
+            sources.release_claim(dest)  # on a failure the .claim file stays unlocked: a retry of this card reuses the dir, another card skips it
         meta['raw'] = raw.relative_to(vault).as_posix()
         meta.update({target: info[source] for source, target in (('author', 'author'), ('published', 'published'), ('site', 'site'))
                      if info.get(source)})
@@ -2497,16 +2582,34 @@ def process_card(vault, card, found, allow_audio=False, fetch=None, note=None, t
     if note:  # a private card's title may be a mail subject: the note carries only the kind
         label = 'a private ' + kind if private else title
         text = 'owner captured ' + label + (' because ' + reason if reason else ' (no reason given)')
-        note(text, 'grab card ' + card_id + ((' ' + url) if url and not private else ''))
+        digest = hashlib.sha1(text.encode('utf-8')).hexdigest()[:12]
+        def note_once(fresh, fresh_body):  # check and write under the card lock: an overlapping process of this card writes no second note
+            if fresh.get('noted') != digest:
+                note(text, 'grab card ' + card_id + ((' ' + url) if url and not private else ''))
+                fresh['noted'] = digest
+            return fresh, fresh_body
+        _amend(card['path'], note_once)
+        meta['noted'] = digest
     meta.update(status='processed', method=method, snapshot=slug_name, processed=now().isoformat(timespec='seconds'))
     meta.pop('error', None)
     _set_target(meta, target)
-    if title and (not meta.get('title') or str(meta['title']).startswith('http')):
+    retitle = bool(title and (not meta.get('title') or str(meta['title']).startswith('http')))
+    if retitle:
         meta['title'] = _first_line(title, 160)
-        body = re.sub(r'^# .*$', lambda _m: '# ' + meta['title'], body, count=1, flags=re.M)
-    if '## Processed' not in body:
-        body = body.rstrip() + '\n\n## Processed\n\nsnapshot: `wiki/_sources/snap/' + slug_name + '/` catalog: `' + catalog_id + '`'
-    write_card(card['path'], meta, body)
+    def edit_body(text):
+        if retitle:
+            text = re.sub(r'^# .*$', lambda _m: '# ' + meta['title'], text, count=1, flags=re.M)
+        if '## Processed' not in text:
+            text = text.rstrip() + '\n\n## Processed\n\nsnapshot: `wiki/_sources/snap/' + slug_name + '/` catalog: `' + catalog_id + '`'
+        return text
+    changed = {k: v for k, v in meta.items() if card['meta'].get(k) != v}
+    def merge(fresh, fresh_body):  # the card as it is on disk now: a capture that landed while we worked is kept
+        fresh = {**fresh, **changed}
+        fresh.pop('error', None)
+        if _plain(fresh_body) != _plain(card['body']):
+            fresh['status'] = 'pending'  # new text arrived during processing: the card goes round again
+        return fresh, edit_body(fresh_body)
+    _amend(card['path'], merge)
     entry.update(status='processed', method=method, snapshot='wiki/_sources/snap/' + slug_name, catalog=catalog_id)
     return entry
 
@@ -2529,7 +2632,7 @@ def process(vault, card_ids=None, allow_audio=False, retry=False, fetch=None, no
         except Exception as exc:  # one broken source must not stop the queue
             meta = dict(card['meta'])
             meta.update(status='pending' if background else 'error', error=(type(exc).__name__ + ': ' + str(exc))[:200])
-            write_card(card['path'], meta, card['body'])  # background: the card stays pending, the reason sits in `error`
+            _amend(card['path'], lambda fresh, body: ({**fresh, 'status': meta['status'], 'error': meta['error']}, body))  # background: stays pending, the reason sits in `error`
             results.append({'id': card['id'], 'title': meta.get('title'), 'status': meta['status'], 'note': meta['error']})
     return {'status': 'ok', 'processed': len(results), 'cards': results,
             'tools': {name: bool(path) for name, path in found.items()}}
@@ -2548,9 +2651,8 @@ def spawn_process(vault, card_id):
     except Exception as exc:
         try:
             card = find_card(vault, card_id)
-            meta = dict(card['meta'])
-            meta.update(status='pending', error=('process did not start: ' + str(exc))[:200])
-            write_card(card['path'], meta, card['body'])
+            reason = ('process did not start: ' + str(exc))[:200]
+            _amend(card['path'], lambda fresh, body: ({**fresh, 'status': 'pending', 'error': reason}, body))
         except Exception:
             pass
         return False
@@ -2654,10 +2756,25 @@ def intention(vault):
             elif meta.get('status') in ('pending', 'extracted') and days > RAW_DAYS:
                 raw.append(row)
         if dirty:
-            write_card(card['path'], meta, card['body'])
+            _amend(card['path'], lambda fresh, body: ({**fresh, 'shown': fresh.get('shown') or stamp}, body))  # fresh read: a capture since ours is kept
     ratio = round(within / matured, 3) if matured else None
     return {'status': 'ok', 'pending_processed': stale, 'pending_unprocessed': raw,
             'metric': {'processed': matured, 'used': within, 'rate': ratio, 'window_days': STALE_DAYS, 'kill_floor': 0.2}}
+
+
+def _set_card_paths(vault, paths):
+    """Catalog `card_path` of the cards in {card id: vault-relative path}, under the catalog lock (never held while a card lock is waited for)."""
+    import memrove_v3_research as research
+    with research.catalog_lock(vault):
+        try:
+            cat = research.read_catalog(vault)
+        except (OSError, ValueError):
+            cat = None
+        if cat:
+            for item in cat['items']:
+                if item.get('card') in paths:
+                    item['card_path'] = paths[item['card']]
+            research._write_catalog(vault, cat)
 
 
 def archive(vault):
@@ -2668,24 +2785,20 @@ def archive(vault):
     used = set(_used_ids(vault, [c['id'] for c in entries]))  # re-checked now: a citation since the showing wins
     moved = []
     for card in entries:
-        meta = card['meta']
-        if card['id'] in used or meta.get('target') or meta.get('status') != 'processed' or not meta.get('shown') \
-                or _age(meta, card['path'])[1] <= STALE_DAYS:
-            continue
-        target = inbox(vault) / ARCHIVE / card['path'].name
-        target.parent.mkdir(exist_ok=True)
-        os.replace(card['path'], target)
-        moved.append(card['id'])
+        with _locked(inbox(vault)):  # the test and the move are one step: a recapture that reopened the card since our read keeps it in the inbox
+            try:
+                meta, _ = read_card(card['path'])
+            except FileNotFoundError:
+                continue
+            if card['id'] in used or meta.get('target') or meta.get('status') != 'processed' or not meta.get('shown') \
+                    or _age(meta, card['path'])[1] <= STALE_DAYS:
+                continue
+            target = inbox(vault) / ARCHIVE / card['path'].name
+            target.parent.mkdir(exist_ok=True)
+            os.replace(card['path'], target)
+            moved.append(card['id'])
     if moved:
-        try:
-            cat = json.loads(research._catalog_path(vault).read_text(encoding='utf-8'))
-        except (OSError, ValueError):
-            cat = None
-        if cat:
-            for item in cat['items']:
-                if item.get('card') in moved:
-                    item['card_path'] = INBOX + '/' + ARCHIVE + '/' + item['card'] + '.md'
-            research._write_catalog(vault, cat)
+        _set_card_paths(vault, {c: INBOX + '/' + ARCHIVE + '/' + c + '.md' for c in moved})
     return {'status': 'ok', 'archived': moved, 'folder': INBOX + '/' + ARCHIVE}
 
 

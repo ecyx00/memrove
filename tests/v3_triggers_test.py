@@ -45,7 +45,7 @@ class TriggerTest(unittest.TestCase):
         rid = self.seed()
         out = self.hook()["hookSpecificOutput"]
         self.assertEqual(out["hookEventName"], "PreToolUse")
-        self.assertTrue(out["additionalContext"].startswith(f"memrove lesson {rid}"), out)
+        self.assertTrue(out["additionalContext"].startswith(f"memrove lesson {rid}"), out)   # a trigger fires as an instruction: no data frame
         self.assertIn(LESSON, out["additionalContext"])
         self.assertEqual(self.hook(), {})                        # once per session
         self.assertNotEqual(self.hook(agent="a1"), {})           # another agent in the same session
@@ -58,6 +58,8 @@ class TriggerTest(unittest.TestCase):
             out = self.hook()["hookSpecificOutput"]
             self.assertEqual(out["permissionDecision"], "deny")
             self.assertIn("Never run pytest", out["permissionDecisionReason"])
+            self.assertTrue(out["permissionDecisionReason"].startswith("memrove lesson"), out)   # a deny keeps its full force: no data frame around it
+            self.assertNotIn("memrove-data", out["permissionDecisionReason"])
 
     def test_trigger_command_survives_rebuild(self):
         rid = self.cli("remember", LESSON, "--kind", "lesson", "--cwd", str(self.proj))

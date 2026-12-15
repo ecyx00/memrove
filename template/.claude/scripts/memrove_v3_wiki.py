@@ -316,7 +316,7 @@ def check(page, store, state, vault=None):
         elif kind == "memrove":
             try:
                 r = recall.show(store, ident)
-                if str(r.get("id")) == ident:
+                if str(r.get("id")) == ident and r.get("status") not in ("deleted_by_user", "retired", "merged"):  # a forgotten record is not a source; a closed one still is (history)
                     res = (True, r.get("valid_from"), r.get("status"))
             except Exception:
                 pass
@@ -420,21 +420,53 @@ def check(page, store, state, vault=None):
 
 # ---- build ---------------------------------------------------------------------------------------------------------------
 
-def _index_entry(root_dir, meta, group):
+def page_keys(text):
+    """The forget keys of the messages and records a page cites: the page's inputs."""
+    return {("msg:" if kind == "m" else "rec:") + ident for kind, ident in TAG.findall(text) if kind in ("m", "memrove")}
+
+
+def _page_inputs(body, store, state):
+    """[[key, sha256 of the cited text]] for the [m:] and [memrove:] tags of a page body; written into its index entry."""
+    from memrove_v3_forgetscan import inputs_json
+    out = []
+    for kind, ident in dict.fromkeys(TAG.findall(body)):
+        if kind == "m" and ident.isdigit():
+            m = chatlog.get(state, int(ident))
+            out.append((f"msg:{ident}", m and m.get("text")))
+        elif kind == "memrove" and store is not None:
+            import memrove_v3_recall as recall
+            out.append((f"rec:{ident}", recall.show(store, ident).get("text")))
+    return json.loads(inputs_json(out))
+
+
+def index_update(ip, fn):
+    """Read index.json (or {}), apply fn(index) -> index, write it back under an exclusive lock and by rename: two publishes never lose each other's entry."""
+    import fcntl
+    ip = Path(ip)
+    ip.parent.mkdir(parents=True, exist_ok=True)
+    with open(ip.with_name(ip.name + ".lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            index = json.loads(ip.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            index = {}
+        index = fn(index)
+        tmp = ip.with_name(ip.name + f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(index, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, ip)
+
+
+def _index_entry(root_dir, meta, group, inputs=()):
     """Write or replace the page's entry in <root_dir>/index.json; the page file lives in <vault>/wiki/_concepts."""
-    root_dir.mkdir(parents=True, exist_ok=True)
-    ip = root_dir / "index.json"
-    try:
-        index = json.loads(ip.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        index = {}
-    index.update(project=meta["project"], root=meta["root"], generated=meta["updated"])
-    groups = index.setdefault("groups", [])
-    g = next((g for g in groups if g["title"] == group), None) or groups.append({"title": group, "pages": []}) or groups[-1]
-    entry = {"slug": meta["slug"], "title": meta["title"], "one_liner": meta["one_liner"], "updated": meta["updated"], "status": "ok",
-             "file": f"../_concepts/{meta['slug']}.md"}
-    g["pages"] = [p for p in g["pages"] if p["slug"] != meta["slug"]] + [entry]
-    ip.write_text(json.dumps(index, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    def put(index):
+        index.update(project=meta["project"], root=meta["root"], generated=meta["updated"])
+        groups = index.setdefault("groups", [])
+        g = next((g for g in groups if g["title"] == group), None) or groups.append({"title": group, "pages": []}) or groups[-1]
+        entry = {"slug": meta["slug"], "title": meta["title"], "one_liner": meta["one_liner"], "updated": meta["updated"], "status": "ok",
+                 "file": f"../_concepts/{meta['slug']}.md", "inputs": list(inputs)}
+        g["pages"] = [p for p in g["pages"] if p["slug"] != meta["slug"]] + [entry]
+        return index
+    index_update(root_dir / "index.json", put)
 
 
 def publish(page, store, state, vault):
@@ -458,6 +490,26 @@ def publish(page, store, state, vault):
     one_liner = (re.match(r".*?[.!?](?=\s|$)", first) or re.match(r".*", first)).group(0)
     m = {"slug": page.stem, "title": meta.get("title") or (h1.group(1) if h1 else page.stem), "one_liner": one_liner,
          "updated": meta.get("updated") or "", }
+    inputs = _page_inputs(body, store, state)
     for name, path in roots.items():
-        _index_entry(Path(vault) / "wiki" / name, {**m, "project": name, "root": path}, meta.get("group") or "Concepts")
+        _index_entry(Path(vault) / "wiki" / name, {**m, "project": name, "root": path}, meta.get("group") or "Concepts", inputs)
     return []
+
+
+def recheck(store, state, vault):
+    """Run check on every page an index lists; a page that fails is marked status "stale" (its entry stays, the page is not served as ok). -> {slug: error count}."""
+    out = {}
+    for ip in sorted((Path(vault) / "wiki").glob("*/index.json")):
+        def mark(index):
+            for g in index.get("groups", []):
+                for e in g["pages"]:
+                    page = ip.parent / e["file"]
+                    errs = check(page, store, state, vault) if page.is_file() else ["page file missing"]
+                    out[e["slug"]] = len(errs)
+                    e.pop("recheck_errs", None)
+                    if errs:
+                        e["recheck_errs"] = len(errs)  # recheck's own verdict, apart from the `stale` reasons: the stale scan must not un-stale a page this check failed
+                    e["status"] = "stale" if errs or e.get("stale") else "ok"  # `stale` (reasons) is set by memrove_v3_stale and goes with the entry when the page is republished
+            return index
+        index_update(ip, mark)
+    return out

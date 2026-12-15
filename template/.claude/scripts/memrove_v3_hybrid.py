@@ -193,7 +193,7 @@ def decide(top, cfg, embedder_name):
     key, tau, delta = ("s2", threshold(cfg, "tau2", embedder_name), threshold(cfg, "delta2", embedder_name)) if use2 else ("s1", threshold(cfg, "tau1", embedder_name), threshold(cfg, "delta1", embedder_name))
     pool = sorted((c for c in top if key in c), key=lambda c: -c[key])
     best = pool[0][key] if pool else 0.0
-    chosen, why = [], {}
+    chosen, why = [], {c["id"]: f"no_{key}" for c in top if key not in c}  # not scored by this stage: never log it as "selected"
     for c in pool:
         if c[key] < tau:
             why[c["id"]] = f"below_{key}"
@@ -223,9 +223,12 @@ def in_band(top, cfg, l1_name):
 
 
 def l2_rescore(top, qv, vecs, ids, cfg, l2_name):
-    """Pure part of L2: score each candidate with the L2 vectors (sets cos2, z2, s2 on those that have one). -> number of candidates scored."""
+    """Pure part of L2: score the candidates with the L2 vectors (sets cos2, z2, s2). All or none: one candidate without a vector
+    would be dropped from decide()'s pool, so then nothing is scored and the L1 answer stands. -> number of candidates scored."""
     from memrove_v3_embed import cosine
     cos = {rid: cosine(qv, v) for rid, v in vecs.items() if rid in ids}
+    if any(c["id"] not in cos for c in top):
+        return 0
     z = zscores(cos)
     lex_w, znorm = float(option(cfg, "lex_w", l2_name)), bool(option(cfg, "znorm", l2_name))
     n = 0

@@ -290,16 +290,25 @@ class VecStore:
         db = sqlite3.connect(self.path, timeout=5)
         db.execute("CREATE TABLE IF NOT EXISTS vec(h TEXT, model TEXT, v BLOB, PRIMARY KEY(h, model)) WITHOUT ROWID")
         db.execute("CREATE TABLE IF NOT EXISTS link(id TEXT, model TEXT, h TEXT, PRIMARY KEY(id, model)) WITHOUT ROWID")
+        if "stale" not in {r[1] for r in db.execute("PRAGMA table_info(link)")}:
+            db.execute("ALTER TABLE link ADD COLUMN stale INTEGER")  # 1 = the record changed since this vector was made (memrove_v3_stale); refresh() relinks it fresh
         return db
 
-    def load(self, model):
-        """-> {record id: unit vector}. Empty when nothing has been computed yet."""
+    def load(self, model, ids=None):
+        """-> {record id: unit vector} (only `ids` when given). Empty when nothing has been computed yet."""
         if not self.path.is_file():
             return {}
         try:
             db = self._db()
             try:
-                rows = db.execute("SELECT link.id, vec.v FROM link JOIN vec ON vec.h=link.h AND vec.model=link.model WHERE link.model=?", (model,)).fetchall()
+                live = " AND link.stale IS NOT 1" if "stale" in {r[1] for r in db.execute("PRAGMA table_info(link)")} else ""  # a file from before the column
+                if ids is None:
+                    rows = db.execute("SELECT link.id, vec.v FROM link JOIN vec ON vec.h=link.h AND vec.model=link.model WHERE link.model=?" + live, (model,)).fetchall()
+                else:
+                    ids, rows = list(ids), []
+                    for i in range(0, len(ids), 500):   # SQLite caps the number of bound variables
+                        part = ids[i:i + 500]
+                        rows += db.execute(f"SELECT link.id, vec.v FROM link JOIN vec ON vec.h=link.h AND vec.model=link.model WHERE link.model=? AND link.id IN ({','.join('?' * len(part))})" + live, (model, *part)).fetchall()
             finally:
                 db.close()
         except sqlite3.Error:
@@ -334,11 +343,12 @@ class VecStore:
                 vs = embedder.embed(texts, titles=[todo[h][0] for h in batch]) if getattr(embedder, "titled", False) else embedder.embed(texts)
                 for h, v in zip(batch, vs):
                     db.execute("INSERT OR REPLACE INTO vec VALUES(?,?,?)", (h, embedder.name, v.tobytes()))
+                db.commit()  # one transaction over a 6,700-vector backfill spilled past the 2 MB page cache and held the exclusive lock until its end: readers (a 2 s recall alarm) got nothing. A vector without a link yet is a cache hit for the next run
                 done += batch
             hs = done
             if prune:  # a full record list (sync time): vanished ids and unlinked vectors go
                 db.execute("DELETE FROM link WHERE model=?", (embedder.name,))
-            db.executemany("INSERT OR REPLACE INTO link VALUES(?,?,?)", [l for l in links if l[2] in have or l[2] in todo and l[2] in hs])
+            db.executemany("INSERT OR REPLACE INTO link(id,model,h) VALUES(?,?,?)", [l for l in links if l[2] in have or l[2] in todo and l[2] in hs])
             if prune:
                 db.execute("DELETE FROM vec WHERE model=? AND h NOT IN (SELECT h FROM link WHERE model=?)", (embedder.name, embedder.name))
             db.commit()
@@ -359,20 +369,98 @@ def refresh(state, spec=None, limit=None):
         embedder = get_embedder(spec or cfg["embedder"])
         records = [(rid, _json.loads(payload)) for payload, _, rid in _load(StateStore(state))]
         out = VecStore(state).refresh(records, embedder, limit)
-        if cfg.get("cascade") and not isinstance(embedder, DaemonEmbedder) and ensure_daemon(cfg.get("daemon_python"), cfg.get("daemon_idle", 600)):
-            out["l2"] = VecStore(state).refresh(records + _search_only(state, records) + owner_messages(state), DaemonEmbedder(), limit or cfg.get("l2_limit", 128))
+        if cfg.get("cascade") and not isinstance(embedder, DaemonEmbedder):
+            py = cfg.get("daemon_python")
+            if not ensure_daemon(py, cfg.get("daemon_idle", 600)):
+                note_l2(state, f"daemon did not start (python: {py or sys.executable})")
+            else:
+                try:
+                    out["l2"] = VecStore(state).refresh(records + _search_only(state, records) + owner_messages(state), DaemonEmbedder(), limit or cfg.get("l2_limit", 128))
+                except OSError as exc:  # DaemonEmbedder: "embed daemon unavailable" (the daemon answers ping but not embed: mlx or the weights are missing)
+                    note_l2(state, f"embed failed: {exc}")
+                    raise
+                note_l2(state, None)
         return out
     except Exception as exc:
         return {"error": type(exc).__name__}
 
 
-PASTED = re.compile(r"^\s*(?:<|spawn|launch|execute only|use the agent tool|do these \d|you are (?:the|an?) |sendmessage|run (?:the |`)|do not edit any file|reply with )|\[Subagent hand-back\]|```|\n\s*(?:[-*#]|\d+[.)]) ", re.I)
+def note_l2(state, error):
+    """<state>/l2-status.json: why the cascade's EG2 vectors (L2) could not be built, read by memrove_v3_health; cleared by the next success.
+    Without it a dead daemon only shows as recall quietly falling back to the static model."""
+    p = Path(state) / "l2-status.json"
+    if error:
+        p.write_text(json.dumps({"error": error, "at": time.time()}), encoding="utf-8")
+    else:
+        p.unlink(missing_ok=True)
+
+
+# Text that is not the owner's own words: tool/system tags, agent notes, briefs and orders, hand-backs. Anchored on openers; the shape of the rest (lists, shell, code, English) is judged by _pasted().
+PASTED = re.compile(r"^\s*(?:<!--|</?[a-z][\w-]*(?:\s+\w+=\S*)?>|spawn|launch|execute only|use the agent tool|do these \d|you are (?:the|an?) |sendmessage|run (?:the |`)|do not edit any file|reply with |here is a note offered by|director\s*:|(?:görev|adım)\s*\d*\s*:)|\[Subagent hand-back\]", re.I)
+ORDER = re.compile(r"^\s*(?:goal:|read and return)", re.I)   # English orders written by an agent; the owner's own "Goal: ..." is Turkish
+BULLET = re.compile(r"\s*(?:[-*•>|#{}\[\]]|\$ |% |>>> |[A-ZÇĞİÖŞÜ]\) |(?:adım|görev|faz|bölüm|madde|konu)\s*\d*\s*[:.])", re.I)   # list, quote, table, heading, bracket, prompt, "Adim 3:"
+TERMINAL = re.compile(r"\bcode (?:Python|Yaml|Bash|Java|JSON|SQL|JavaScript|Swift)\b|\btraceback\b", re.I)   # chat-export code-block label, Python error dump
+SHELL = re.compile(r"\s*(?:last login|\(base\)|\w+@[\w.-]+[: ]\S*\s*[%$#] |[$%]\s)", re.I)   # a shell session, only when the message opens with it: owner words before a paste stay
+MARKDOWN = re.compile(r"\*\*[^*]+\*\*|`[^`\n]+`")   # bold and code spans: how an assistant writes, not how the owner types
+LISTED = re.compile(r"\n\s*(?:[-*#]|\d+[.)]) ")   # a list line: in an imported chat that marks an assistant answer pasted back
+TR_WORDS = re.compile(r"\b(?:bir|ve|bu|için|mi|mı|ne|da|de|ama|çok|var|yok|şu|ben|sen|biz|nasıl|olsun|yap|et|ki|gibi|dimi|evet|hayır|tamam|şimdi)\b")
 MAX_MSG = 1000   # shortcut: the chat index does not tag the author, so pasted briefs, logs and hand-backs are recognised by shape. Upgrade when it does.
 
 
-def owner_text(text):
-    """True for a 'user' chat message that is the owner's own words (short chat prose), not a pasted prompt, brief, log or hand-back."""
-    return len(text) <= MAX_MSG and text.count("\n") < 8 and not PASTED.search(text)
+# Harness probes: one-line English orders to a tool-using agent, typed to test the harness (hooks, tools, memory, subagents), never a task or decision.
+# Tight form: the opening words of the probes in the chat log. Turkish chat ("run B de hangi sahneler...") and real English prompts ("Implement the plan...", "Say it in Turkish slang") do not match.
+PROBE = re.compile(r"^\s*nonce-|^\s*(?:(?:yes|ok|sadece analiz)[.,:]?\s+)?(?:run (?:exactly|this|these|in the (?:fore|back)ground|`?sleep|rg|grep)\b|run:|reply with (?:only|exactly|the single|one word)|say ok and nothing else|read-only, change nothing|text-only judge|ask me one yes/no|claude --permission-mode|delegate this to the \w+ subagent|read the full contents of these|report in one line each|use the (?:\w+ subagent|\w+ tool)|use (?:task|todo)\w+|without (?:using )?any tool|load the \w+ tool|call (?:the )?agent\b|"
+                   r"append (?:a|the) (?:line|comment)|read each file|start \d+ background|say only|print the (?:absolute|first)|quote the (?:exact|first)|memory: you may|first[,:] (?:do you|a long note)|remember this decision: we chose .{0,60}probe|in m\.py|create notes)", re.I)
+# Loose form: an English imperative opener plus a test-protocol phrase, in a short message with no Turkish in it.
+PROBE_OPEN = re.compile(r"^\W*(?:(?:yes|ok|nonce[-\w]*)[.,:]?\s+)?(?:run|use|call|delegate|launch|read|quote|report|output|ask me|create the|open the|text-only|in one message|claude --|reply|answer|print|list|say|read-only)\b", re.I)
+PROBE_CUE = re.compile(r"\b(?:say (?:none|denied)|reply with (?:the single word|line \d)|toolsearch|hook (?:note|context)|system reminder|proof note|agent tool)\b", re.I)   # harness vocabulary only: "print", "report", "one line", "subagent" are also what a real task says
+TURKISH = re.compile(r"[ığüşöçİĞÜŞÖÇ]|\b(?:bir|ve|bu|için|mi|mı|ne|da|de|ama|çok|var|yok|şu|ben|sen|biz|nasıl|olsun|yap|et|ki|gibi|dimi|evet|hayır|tamam|şimdi)\b")   # no re.I: it would make "i" match "ı"
+PROBE_MAX = 600
+
+
+AGENT_ORDER = re.compile(r"^\s*(?:director\s*:|<!-- FindingID)", re.I)
+SIDE_NOTE = re.compile(r"^\s*here is a note offered by", re.I)
+
+
+def _turkish(text):
+    return bool(re.search("[ığüşöçİĞÜŞÖÇ]", text)) or len(TR_WORDS.findall(text)) >= 3
+
+
+def agent_order(text):
+    """An order or note an agent wrote that arrives as a 'user' message: a Director/side-agent opener, or an English "Goal: ..." brief (the owner's own is Turkish)."""
+    if SIDE_NOTE.match(text):   # a note with the owner's reply typed under it keeps the reply: only a note that is all quote is the agent's
+        return all(l.lstrip().startswith(">") for l in text.splitlines()[1:] if l.strip())
+    return bool(AGENT_ORDER.search(text)) or bool(ORDER.search(text)) and not _turkish(text)
+
+
+def is_probe(text):
+    return bool(PROBE.search(text)) or len(text) <= PROBE_MAX and bool(PROBE_OPEN.search(text) and PROBE_CUE.search(text)) and not TURKISH.search(text)
+
+
+def _structural(line):
+    """A line that is a bullet, heading, table row, indented or mostly symbols: pasted material, not chat prose."""
+    s = line.strip()
+    return bool(BULLET.match(line)) or line.startswith(("    ", "\t")) or sum(c.isalpha() or c == " " for c in s) / len(s) < 0.7
+
+
+def _pasted(text):
+    body = re.sub(r"```.*?(?:```|$)", " ", text, flags=re.S)   # a fenced block is code; what the owner wrote around it still counts
+    lines = [l for l in (clean_message(l) for l in body.splitlines()) if l]
+    turkish = _turkish(text)
+    if body != text and (len(body.split()) < 4 or not turkish):
+        return True
+    if len(lines) >= 4 and not turkish or (not turkish and ORDER.search(text)) or TERMINAL.search(text) or len(lines) >= 2 and SHELL.match(text) or len(lines) >= 3 and len(MARKDOWN.findall(text)) >= 2:
+        return True   # the owner writes Turkish: several English lines, an English order or a shell session are pasted
+    structural = sum(map(_structural, lines))
+    return len(lines) >= 3 and structural / len(lines) >= 0.5 or len(lines) >= 8 and structural / len(lines) >= 0.25
+
+
+def owner_text(text, imported=False):
+    """True for a 'user' chat message that is the owner's own words (chat prose, several paragraphs and numbered answers included), not a pasted prompt, brief, log, hand-back, agent order or harness probe."""
+    if len(text) > MAX_MSG or PASTED.search(text) or is_probe(text):
+        return False
+    # Imported chats (ChatGPT, Cursor, ...): a "user" turn with several lines is mostly an assistant answer or spec pasted back (10 of 20 sampled were), so the old plain shape rule stays there.
+    return not (text.count("\n") >= 8 or "```" in text or LISTED.search(text)) if imported else not _pasted(text)
 
 
 SKILL_TAGS = re.compile(r"\[\$?[\w-]+\]\([^)]*\)|\[Image #\d+\]|(?<!\w)[$/][a-z][\w-]*(?=\s|,|$)|&#x20;|https?://\S+")
@@ -384,16 +472,19 @@ def clean_message(text):
 
 
 def owner_messages(state):
-    """[("msg:<id>", {"text": ...})]: the owner's chat messages for the dense lane of subagent recall (vectors in the EG2 store, built at sync time)."""
+    """[("msg:<id>", {"text": ...})]: the owner's chat messages for the dense lane of subagent recall (vectors in the EG2 store, built at sync time).
+    Imported chats (ChatGPT, Cursor, ...) come as "msg:x-<hash>"; a hard-forgotten import is not listed, so the next refresh prunes its vector."""
+    import memrove_v3_imports as imports
+    out = []
     path = Path(state) / "chatlog" / "search.db"
-    if not path.is_file():
-        return []
-    db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
-    try:
-        out = [(f"msg:{i}", {"text": clean_message(t)}) for i, t in db.execute("SELECT id, text FROM m WHERE kind = 'user'") if owner_text(t)]
-        return [(k, r) for k, r in out if len(r["text"]) >= 25 and len(r["text"].split()) >= 4]   # '/compact', 'devam et' and the like carry no idea
-    finally:
-        db.close()
+    if path.is_file():
+        db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
+        try:
+            out = [(f"msg:{i}", {"text": clean_message(t)}) for i, t in db.execute("SELECT id, text FROM m WHERE kind = 'user'") if owner_text(t)]
+        finally:
+            db.close()
+    out += [(f"msg:{i}", {"text": clean_message(t)}) for i, _, _, t in imports.rows(state, kind="user") if owner_text(t, imported=True)]
+    return [(k, r) for k, r in out if len(r["text"]) >= 25 and len(r["text"].split()) >= 4]   # '/compact', 'devam et' and the like carry no idea
 
 
 def _search_only(state, have):

@@ -133,6 +133,8 @@ class Exposure(unittest.TestCase):
         self.assertIn("pelican", out.stdout, out.stderr)
         got = sqlite3.connect(state / "memory.sqlite3").execute("SELECT session, item_id, slot FROM exposure WHERE path='zoom'").fetchall()
         self.assertEqual(got, [(ex.key("sess-2"), "0", "n=1")])
+        out = cli("show", "0")  # a message number given to show opens the message, as zoom <id> 1
+        self.assertIn("pelican", out.stdout, out.stderr)
 
     def test_log_dedupes_ids_and_needs_the_db(self):
         import memrove_v3_exposure as ex

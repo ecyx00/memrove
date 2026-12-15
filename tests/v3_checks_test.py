@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+from frame_util import unframe
 import tempfile
 import unittest
 from pathlib import Path
@@ -23,8 +24,10 @@ class Checks(unittest.TestCase):
         self.env.update(HOME=str(self.tmp), CLAUDE_CODE_SESSION_ID="s1", MEMROVE_NO_LLM="1")
 
     def cli(self, *a):
-        return subprocess.run([sys.executable, str(ROOT / "scripts/memrove_v3.py"), "--vault", str(self.vault), "--state", str(self.state), *a],
-                              env=self.env, capture_output=True, text=True, cwd=self.proj)
+        p = subprocess.run([sys.executable, str(ROOT / "scripts/memrove_v3.py"), "--vault", str(self.vault), "--state", str(self.state), *a],
+                           env=self.env, capture_output=True, text=True, cwd=self.proj)
+        p.stdout = unframe(p.stdout)
+        return p
 
     def remember(self, text, *a):
         return self.cli("remember", text, "--kind", "decision", "--cwd", str(self.proj), *a)

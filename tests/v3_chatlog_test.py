@@ -400,10 +400,11 @@ class ReadersTest(Base):
         whole = ct.zoom(self.state, 3, 1)
         self.assertTrue(whole.startswith('3+1|user (2026-10-07'))
         self.assertIn('m3 ' + 'x' * 700, whole)
+        snapped = ct.zoom(self.state, 3, 2).splitlines()   # an unaligned line is snapped to the one holding the message, and said
+        self.assertEqual(snapped[0], '(zoom 3 2 opened as line 2+2, which holds message 3)')
+        self.assertTrue(ct.zoom(self.state, 0, 3).startswith('(zoom 0 3 opened as line 0+4'))
         with self.assertRaises(ValueError):
-            ct.zoom(self.state, 3, 2)
-        with self.assertRaises(ValueError):
-            ct.zoom(self.state, 0, 3)
+            ct.zoom(self.state, 10 ** 6, 1)   # past the log: still an error
         self.assertEqual(ct.date_of(self.state, 3), '2026-10-07 10:00:00 +0000')
 
     def test_zoom_pages_a_long_message(self):
@@ -424,8 +425,9 @@ class ReadersTest(Base):
         mem.sync()
         mem.save()
         text = ct.instruction(self.state)
-        self.assertIn('memrove wake', text)
         self.assertIn('memrove zoom', text)
+        self.assertIn('unmatched:', text)   # the note teaches when and how to search (no `wake` line any more)
+        self.assertNotIn('memrove wake', text)
         self.assertIn('memrove search', text)
         self.assertLess(len(text), 2500)
 
@@ -814,6 +816,11 @@ class GateTest(Base):
 
 
 class OptOutAndSearch(Base):
+    def hits(self, *a, **kw):
+        """search text without the session-count lines, which the tests below do not look at"""
+        import memrove_v3_chatsearch as cs
+        return '\n'.join(l for l in cs.search(self.state, *a, **kw).splitlines() if not l.startswith('sessions ') and ' sessions matched: memrove subject ' not in l)
+
     def project(self, home, name, cwd_key='cwd'):
         proj = home / '.claude/projects' / name
         proj.mkdir(parents=True)
@@ -860,28 +867,29 @@ class OptOutAndSearch(Base):
         with chatlog.lock(self.state):
             chatlog.ingest(self.state, home)
         self.assertEqual(sorted(m['text'] for m in chatlog.messages(self.state)), ['owner prompt', 'owner reply'])
+        self.assertEqual({m['sid'] for m in chatlog.messages(self.state)}, {'s'})   # the transcript's session id, from its file name
 
     def test_search_finds_turkish_forms_incrementally(self):
         import memrove_v3_chatsearch as cs
         chatlog.append(self.state, [{'kind': 'user', 'text': t, 'date': '2026-10-07T10:00:00+00:00'} for t in (
             'Bugün hava güzel', 'Kararlarımızı yazalım: IŞIK sistemi için postgres seçtik', 'başka bir konu')])
-        out = cs.search(self.state, 'karar postgres')
+        out = self.hits('karar postgres')
         self.assertEqual(out.splitlines()[0].split('|')[:3], ['1', '2026-10-07 10:00', 'user'])
         self.assertIn('postgres', out)
-        self.assertEqual(cs.search(self.state, 'ışık').split('|')[0], '1')  # dotless i folds
-        self.assertEqual(cs.search(self.state, 'zzzz'), 'no message matches')
+        self.assertEqual(self.hits('ışık').split('|')[0], '1')  # dotless i folds
+        self.assertEqual(self.hits('zzzz'), 'no message matches')
         chatlog.append(self.state, [{'kind': 'agent', 'text': 'new message postgres', 'date': '2026-10-07T11:00:00+00:00'}])
-        self.assertEqual({l.split('|')[0] for l in cs.search(self.state, 'postgres').splitlines()}, {'1', '3'})
+        self.assertEqual({l.split('|')[0] for l in self.hits('postgres').splitlines()}, {'1', '3'})
 
     def test_search_reindexes_a_replaced_log(self):
         import shutil
         import memrove_v3_chatsearch as cs
         chatlog.append(self.state, [{'kind': 'user', 'text': t, 'date': '2026-10-07T10:00:00+00:00'} for t in ('eski postgres', 'eski redis')])
-        self.assertEqual(cs.search(self.state, 'postgres').split('|')[0], '0')
+        self.assertEqual(self.hits('postgres').split('|')[0], '0')
         shutil.rmtree(chatlog.root(self.state) / 'main')  # a longer log swapped in: same ids, other messages
         chatlog.append(self.state, [{'kind': 'user', 'text': t, 'date': '2026-10-01T10:00:00+00:00'} for t in ('yeni sqlite', 'yeni mongo', 'yeni postgres')])
-        self.assertEqual(cs.search(self.state, 'postgres').split('|')[0], '2')
-        self.assertEqual(cs.search(self.state, 'redis'), 'no message matches')
+        self.assertEqual(self.hits('postgres').split('|')[0], '2')
+        self.assertEqual(self.hits('redis'), 'no message matches')
 
     def test_search_full_word_beats_prefix_and_compounds_meet(self):
         import memrove_v3_chatsearch as cs
@@ -889,27 +897,42 @@ class OptOutAndSearch(Base):
         chatlog.append(self.state, [{'kind': 'user', 'text': t, 'date': d} for t in (
             'graph graph graph code review graph torch graph', 'graphs and graphite', 'we chose graphql for the api',
             'context-mode kuruldu', 'unrelated context here', 'mode only here')])
-        ids = lambda q: [l.split('|')[0] for l in cs.search(self.state, q).splitlines()]
+        ids = lambda q: [l.split('|')[0] for l in self.hits(q).splitlines()]
         self.assertEqual(ids('graphql')[0], '2')  # the full token ranks above the graph* prefix hits
         self.assertIn('0', ids('graphql'))        # prefix matching stays for inflection
         for q in ('context-mode', 'context mode', 'contextmode'):
             self.assertEqual(ids(q)[0], '3', q)
+
+    def test_search_counts_sessions_groups_and_filters_source(self):
+        import memrove_v3_chatsearch as cs
+        d = '2026-10-07T10:00:00+00:00'
+        chatlog.append(self.state, [{'kind': 'user', 'text': f'tulip note {i}', 'date': d, 'src': 'claude', 'sid': 'S1'} for i in range(5)]
+                       + [{'kind': 'user', 'text': 'tulip in codex', 'date': d, 'src': 'codex', 'sid': 'S2'}, {'kind': 'user', 'text': 'tulip unkeyed', 'date': d, 'src': 'claude'}])
+        out = cs.search(self.state, 'tulip')
+        self.assertEqual(out.splitlines()[0], 'sessions matching: 3 (claude 2, codex 1)')   # S1, the day of the unkeyed line, S2
+        self.assertIn('sessions note: 1 matched chat-log lines have no session key', out)
+        self.assertEqual(out.splitlines()[1], '3 sessions matched: memrove subject "tulip" lists them')   # the pointer to the breadth command, right after the count
+        self.assertNotIn('sessions matched', cs.search(self.state, 'tulip', source='codex'))
+        shown = [l.split('|')[0] for l in out.splitlines() if l[:1].isdigit() and '|' in l]
+        self.assertEqual(len(shown), 4)   # S1 keeps 2 of its 5, then S2 and the unkeyed line
+        self.assertEqual(cs.search(self.state, 'tulip', source='codex').splitlines()[1].split('|')[3], 'tulip in codex')
+        self.assertEqual(chatlog.get(self.state, 0)['sid'], 'S1')
 
     def test_search_date_range(self):
         import memrove_v3_chatsearch as cs
         days = ('2026-10-05', '2026-10-06', '2026-10-07', '2026-10-08')
         chatlog.append(self.state, [{'kind': 'user', 'text': f'postgres note {d}', 'date': f'{d}T10:00:00+00:00'} for d in days])
         ids = lambda out: [l.split('|')[0] for l in out.splitlines()]
-        self.assertEqual(sorted(ids(cs.search(self.state, 'postgres', since='2026-10-07'))), ['2', '3'])
-        self.assertEqual(sorted(ids(cs.search(self.state, 'postgres', until='2026-10-06'))), ['0', '1'])  # until is inclusive
-        self.assertEqual(ids(cs.search(self.state, 'postgres', since='2026-10-06', until='2026-10-07')).__len__(), 2)
-        self.assertEqual(ids(cs.search(self.state, 'postgres', until='2026-10-06T09:00:00')), ['0'])
-        self.assertEqual(cs.search(self.state, 'postgres', since='2026-11-01'), 'no message matches')
-        self.assertEqual(ids(cs.search(self.state, '', since='2026-10-06', until='2026-10-07')), ['2', '1'])  # newest first
-        self.assertEqual(ids(cs.search(self.state, '', since='2026-10-06', until='2026-10-06')), ['1'])
-        self.assertEqual(cs.search(self.state, ''), 'no message matches')
+        self.assertEqual(sorted(ids(self.hits('postgres', since='2026-10-07'))), ['2', '3'])
+        self.assertEqual(sorted(ids(self.hits('postgres', until='2026-10-06'))), ['0', '1'])  # until is inclusive
+        self.assertEqual(ids(self.hits('postgres', since='2026-10-06', until='2026-10-07')).__len__(), 2)
+        self.assertEqual(ids(self.hits('postgres', until='2026-10-06T09:00:00')), ['0'])
+        self.assertEqual(self.hits('postgres', since='2026-11-01'), 'no message matches')
+        self.assertEqual(ids(self.hits('', since='2026-10-06', until='2026-10-07')), ['2', '1'])  # newest first
+        self.assertEqual(ids(self.hits('', since='2026-10-06', until='2026-10-06')), ['1'])
+        self.assertEqual(self.hits(''), 'no message matches')
         with self.assertRaises(ValueError):
-            cs.search(self.state, 'postgres', since='last week')
+            self.hits('postgres', since='last week')
 
     def test_search_merges_saved_records_with_a_tag(self):
         import sqlite3
@@ -930,11 +953,11 @@ class OptOutAndSearch(Base):
         db.commit()
         db.close()
         ids = lambda out: [l.split('|')[0] for l in out.splitlines()]
-        out = cs.search(self.state, 'zebra cache', until='2026-10-08')
+        out = self.hits('zebra cache', until='2026-10-08')
         self.assertEqual(sorted(ids(out)), ['0', 'rec:obs-new', 'rec:q-auto'])  # hidden: replaced, later than T, dropped, private, expired; cue-captured (q-) records are returned
         self.assertIn('|decision|zebra cache is back', out)
-        self.assertEqual([i for i in ids(cs.search(self.state, 'zebra cache', until='2026-10-06T09:00')) if i.startswith('rec:')], ['rec:obs-old', 'rec:q-auto'])  # a datetime T excludes its own day; the successor is not yet valid
-        self.assertEqual(sorted(i for i in ids(cs.search(self.state, 'zebra cache')) if i.startswith('rec:')), ['rec:obs-late', 'rec:obs-new'])
+        self.assertEqual([i for i in ids(self.hits('zebra cache', until='2026-10-06T09:00')) if i.startswith('rec:')], ['rec:obs-old', 'rec:q-auto'])  # a datetime T excludes its own day; the successor is not yet valid
+        self.assertEqual(sorted(i for i in ids(self.hits('zebra cache')) if i.startswith('rec:')), ['rec:obs-late', 'rec:obs-new'])
 
     def test_field_cap_applies_to_wiki_records_only(self):
         import sqlite3

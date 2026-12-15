@@ -44,6 +44,20 @@ class EvidenceTest(unittest.TestCase):
         self.assertIsNone(evidence.owner_quote(self.state, "the assistant alone wrote this sentence here", None))
         self.assertIsNone(evidence.owner_quote(self.state, None, None))
 
+    def test_t1_owner_quote_finds_the_turn_the_chat_log_lacks_in_the_live_transcript(self):
+        import json
+        home = Path(self.state).parent / "home"
+        (home / ".claude/projects/-x").mkdir(parents=True)
+        live = "bu turu henuz kayda gecmedi, yine de sahibin kendi mesaji"
+        rows = [{"type": "user", "uuid": "u1", "timestamp": "2026-11-23T10:00:00Z", "message": {"content": live}},
+                {"type": "assistant", "uuid": "a1", "timestamp": "2026-11-23T10:00:01Z", "message": {"content": [{"type": "text", "text": "the assistant said this sentence aloud"}]}}]
+        (home / ".claude/projects/-x/sess1.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+        ask = lambda q, **kw: evidence.owner_quote(self.state, q, None, kw.get("session", "sess1"), home)
+        self.assertEqual(ask(live), live)                                   # not in the chat log, in the transcript
+        self.assertIsNone(ask(live, session=None))                          # no session, no fallback
+        self.assertIsNone(ask("bu turu henuz kayda gecmedi, kendi mesajim gibi"))   # a paraphrase
+        self.assertIsNone(ask("the assistant said this sentence aloud"))    # an assistant line
+
     def test_agent_record_never_reaches_the_standing_rules_even_when_verified(self):
         def restated(rid, sentence):
             self.c._patch(rid, "test", assessments={"restate": {"state": "assessed", "answers": {"standing_rule": "yes", "scope": "global", "sentence": sentence}}})

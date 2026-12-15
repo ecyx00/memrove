@@ -57,4 +57,4 @@ def window_fields(msgs, sid, cite):
     v = bridge.verify(book, set(book), n, c.get("span"), n) if isinstance(n, int) and not isinstance(n, bool) else {}
     if "content_msg" not in v or not msgs[n - 1][0]:  # no uuid on the line -> nothing to point at
         return {"prov_stage": "unverified"}
-    return {"content_msg": ptr(sid, msgs[n - 1][0]), "content_span": v["content_span"], "authority_msg": ptr(sid, msgs[n - 1][0]), "authority_verdict": "said", "prov_stage": "W"}
+    return {"content_msg": ptr(sid, msgs[n - 1][0]), "content_span": v["content_span"], "content_sha": v["content_sha"], "authority_msg": ptr(sid, msgs[n - 1][0]), "authority_verdict": "said", "prov_stage": "W"}

@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import sys
 import tempfile
 
@@ -14,13 +15,19 @@ _HERE = str(Path(__file__).resolve().parent)
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
-from memrove_v3 import MemoryStore, RevisionConflict, VISIBILITY, _json, is_forgotten
+from memrove_v3 import MemoryStore, RevisionConflict, STORE_ONLY, VISIBILITY, _json, is_forgotten
+import memrove_v3_graph as graph
+from memrove_v3_kinds import NON_SERVABLE
+import memrove_v3_near as near
+import memrove_v3_topics as topics
 from memrove_v3_links import Links
 from memrove_v3_projections import OWNED, project_record, split_user_note
 from memrove_v3_preferences import read as read_preferences
 import memrove_v3_trust as trust
 from memrove_v3_secrets import redact as redact_secrets, record as record_redactions
 
+DEAD_REPLACER = (set(NON_SERVABLE) - {"superseded"}) | {"merged", "untrusted"}  # a replacer in one of these closes nothing; a `superseded` one (A<-B<-C) still holds A closed
+JUDGED = ("assessments", "assessment_state", "rule", "reassess_checked", "reassess", "llm_verdict", "evidence_state", "evidence_refs", "restate_dup_of")  # model verdicts: store state, a note file never holds them
 SKIP_NAMES = {"agents.md", "claude.md", "gemini.md", "skill.md", "hooks.md", "config.md", "settings.md",
               "instructions.md", "codex.md", "setup.md", "install.md"}
 SNAP_DIR = "wiki/_sources/snap"  # third-party raw snapshots with nested YAML: not owner memory
@@ -37,8 +44,10 @@ def _hash(data) -> str:
 _UNRESOLVED = set()   # journals whose OSError this process already reported
 
 
-def atomic(path, text) -> None:
-    """Write through a temp file in the same directory, then rename over the target."""
+def atomic(path, text, expect=None) -> bool:
+    """Write through a temp file in the same directory, then rename over the target. expect=<bytes>: compare-and-swap, the target must
+    still hold exactly these bytes right before the rename, else nothing is replaced and False is returned.
+    shortcut: a writer without a lock can still land inside the microseconds between that compare and the rename; only a lock all writers take closes it."""
     path = Path(path)
     os.makedirs(path.parent, exist_ok=True)
     fd, temp = tempfile.mkstemp(prefix=".memrove-", dir=path.parent)
@@ -47,7 +56,10 @@ def atomic(path, text) -> None:
             out.write(text)
             out.flush()
             os.fsync(out.fileno())
+        if expect is not None and path.read_bytes() != expect:
+            return False
         os.replace(temp, path)
+        return True
     finally:
         if os.path.exists(temp):
             os.unlink(temp)
@@ -419,12 +431,7 @@ class SyncEngine:  # reconciles Markdown files with the store; owns the write-ah
     @staticmethod
     def _tombstone(db, rid, payload):
         """A user-deleted owned note stays as a deleted_by_user record, so it never comes back."""
-        record = json.loads(payload)
-        record.update(status="deleted_by_user", valid_to=datetime.now(timezone.utc).date().isoformat(),
-                      revision=record["revision"] + 1)
-        db.execute("UPDATE records SET payload=? WHERE id=?", (_json(record), rid))
-        db.execute("INSERT INTO events(event_type,record_id,revision,record) VALUES ('deleted_by_user',?,?,?)",
-                   (rid, record["revision"], _json(record)))
+        graph.close_record(db, rid, json.loads(payload), datetime.now(timezone.utc).date().isoformat(), event="deleted_by_user", status="deleted_by_user")
 
     def _mark_source_missing(self, db, gone):
         """A record whose every derived_from source is gone leaves recall but stays for the audit trail."""
@@ -443,6 +450,61 @@ class SyncEngine:  # reconciles Markdown files with the store; owns the write-ah
             rec = json.loads(db.execute("SELECT payload FROM records WHERE id=?", (rid,)).fetchone()[0])
             if rec.get("status") not in dead and not any(alive(s) for s in rec["derived_from"]):
                 update_record(self, rid, {"status": "source_missing", "status_before": rec.get("status")}, db)
+
+    def fields_to_file(self, rec, keys, drop=()):
+        """Write payload fields into the source file's front matter, so a store rebuilt from the vault keeps them (a close, a reflect mark); `drop` keys leave it (a reopen).
+        rec["source_sha256"] follows the new bytes, so sync does not see a hand edit."""
+        try:
+            path = self._path(rec["source"], existing=True)
+            old = path.read_bytes().decode("utf-8")  # bytes, not read_text: no newline translation
+        except (KeyError, ValueError, OSError):
+            return  # no file behind this record
+        if (text := edit_front(old, {**{k: rec[k] for k in keys if rec.get(k)}, **dict.fromkeys(drop)})) is None:  # only the changed keys' lines are edited
+            print(f"memrove: {rec['source']}: front matter cannot be edited safely; {', '.join(keys)} kept in the store only", file=sys.stderr)
+            return
+        if text == old:
+            return
+        atomic(path, text)
+        rec["source_sha256"] = _hash(text)
+
+    def _close_superseded(self, db):
+        """A supersede is two writes (the new record, then the old one's close): a kill between them leaves both live. Every sync finishes it: an open record that a
+        live record lists in `supersedes`, or that lists a live record in `superseded_by`, is closed at the newer one's valid_from. The same pairs get their supersedes edge
+        (graph.declare_supersedes), closed old record or not, and the model-typed edges are then demoted (graph.demote_model_edges). -> n closed"""
+        graph.ensure(db)
+        today = datetime.now(timezone.utc).date().isoformat()
+        ids = lambda v: [] if v is None else json.loads(v) if v.startswith("[") else [v]  # superseded_by is a list, or a bare id when reflect wrote it
+        pairs = set()  # (newer, older): one scan of records, then point lookups by id (a join of records with records scanned 120 s on the live store)
+        for rid, sup, by in db.execute("SELECT id, json_extract(payload,'$.supersedes'), json_extract(payload,'$.superseded_by') FROM records "
+                                       "WHERE json_extract(payload,'$.supersedes') != '[]' OR json_extract(payload,'$.superseded_by') IS NOT NULL"):
+            pairs.update((rid, old) for old in ids(sup) if old != rid)
+            pairs.update((new, rid) for new in ids(by) if new != rid)
+        info = {}
+
+        def get(rid):
+            if rid not in info:
+                row = db.execute("SELECT json_extract(payload,'$.status'), json_extract(payload,'$.valid_from') FROM records WHERE id=?", (rid,)).fetchone()
+                info[rid] = row and (row[0] or "", row[1])
+            return info[rid]
+        by_old = {}  # one write per old record, even when two newer ones list it
+        for new, old in sorted(pairs):
+            n, o = get(new), get(old)
+            if not n or not o or o[0] in ("deleted_by_user", "source_missing") or n[0] in DEAD_REPLACER:
+                continue
+            graph.declare_supersedes(db, new, old)
+            cur = by_old.setdefault(old, [n[1] or today, []])
+            cur[0] = min(cur[0], n[1] or today)
+            cur[1].append(new)
+        closed = 0
+        for old, (start, by) in by_old.items():
+            rec = json.loads(db.execute("SELECT payload FROM records WHERE id=?", (old,)).fetchone()[0])
+            if rec.get("valid_to") is None:  # the same write as Core._patch("close"): store state plus the file's valid_to line
+                graph.close_record(db, old, rec, start, superseded_by=list(dict.fromkeys([*graph.as_list(rec.get("superseded_by")), *by])),
+                                   prepare=lambda r: (self.fields_to_file(r, ("valid_to", "invalid_recorded_at")), r)[1])
+                closed += 1
+        graph.drop_unlisted_supersedes(db)  # a settle undone or a list edited out: the edge goes with the list
+        graph.demote_model_edges(db)
+        return closed
 
     def sync(self, full=True):
         """Bring the store in line with the Markdown files. full=False (hook path) reads only changed files."""
@@ -470,9 +532,13 @@ class SyncEngine:  # reconciles Markdown files with the store; owns the write-ah
                     db.execute("INSERT INTO events(event_type,record_id,revision,record) VALUES ('delete',?,?,?)",
                                (rid, json.loads(row[0])["revision"], row[0]))
                     db.execute("DELETE FROM records WHERE id=?", (rid,))
+                    graph.drop_record(db, rid, hard=False)  # a file missing may come back: an agent's or owner's edge is closed, not deleted, and its undo stays; the rest goes
+                    topics.drop_record(db, rid)  # nor an attach, its log or its ledger row
                     deleted += 1
                 db.execute("DELETE FROM markdown_sources WHERE id=?", (rid,))
             records = {k: v for k, v in records.items() if not is_forgotten(db, dict(v, id=k))}  # hard-forgotten: never comes back
+            fresh = []  # records this sync stored for the first time: each waits for a topic (topics.queue_new)
+            stored = []  # records this sync stored or changed: each gets its near edges below, in this transaction
             for rid, record in records.items():
                 row = db.execute("SELECT payload FROM records WHERE id=?", (rid,)).fetchone()
                 before = json.loads(row[0]) if row else None
@@ -485,9 +551,22 @@ class SyncEngine:  # reconciles Markdown files with the store; owns the write-ah
                     record = project_record(self, record)
                 if before and before.get("valid_to") and not record.get("valid_to"):
                     record["valid_to"] = before["valid_to"]  # a close (Core.update) is store state; a file rebuild must not reopen it
-                for k in ("unverified", "reflect"):  # reflect marks are store state too (Core.reflect)
-                    if before and before.get(k) and not record.get(k):
-                        record[k] = before[k]
+                    if before.get("invalid_recorded_at") and not record.get("invalid_recorded_at"):
+                        record["invalid_recorded_at"] = before["invalid_recorded_at"]
+                    record["revision"] = max(record["revision"], before["revision"] + 1)  # the restore changes validity: a compare-and-set that read `before` must fail
+                prior = before or json.loads((db.execute("SELECT record FROM events WHERE record_id=? AND event_type='delete' ORDER BY sequence DESC LIMIT 1", (rid,)).fetchone() or ["{}"])[0])  # a file that comes back after its row was deleted: the row it had
+                same_text = bool(prior) and str(prior.get("text") or "").strip() == str(record.get("text") or "").strip()  # a census pointer was matched to the old text: an edit voids it
+                for k in (("unverified", "reflect") if before else ()) + ((STORE_ONLY + JUDGED) if same_text else ()):  # a touched note (bytes changed, text not) keeps its verdicts; reflect marks and the census's pointers are store state too (Core.reflect, memrove_v3_census)
+                    if prior.get(k) is not None and record.get(k) is None:  # `is None`: message 0 is a real pointer
+                        record[k] = prior[k]
+                if before and not record["source"].startswith(OWNED) and (record.get("status") or "active") == "active" and before.get("status") not in (None, "active", "deleted_by_user"):
+                    record["status"] = before["status"]  # B11: a store-only status (review flag, verdict, retire) outlives a hand edit of a file that only says the default; a file that names another status wins
+                    if before.get("status_before") is not None:
+                        record["status_before"] = before["status_before"]
+                if prior.get("first_seen"):  # first_seen is write once: set when the row is born, then every rewrite (and a restore) carries it
+                    record["first_seen"] = prior["first_seen"]
+                elif before is None:  # a row not yet stamped stays so until `memrove provenance --apply`
+                    record.setdefault("first_seen", datetime.now(timezone.utc).isoformat(timespec="seconds"))
                 payload = _json(record)  # canonical form, comparable with the stored one
                 if row and rid not in owned and row[0] != payload:
                     conflicts.append({"id": rid, "reason": "id already owned by another record"})
@@ -496,6 +575,9 @@ class SyncEngine:  # reconciles Markdown files with the store; owns the write-ah
                     db.execute("UPDATE records SET payload=? WHERE id=?", (payload, rid))  # new file hash only
                 elif not row or row[0] != payload:
                     db.execute("INSERT OR REPLACE INTO records VALUES (?,?)", (rid, payload))
+                    stored.append(record)
+                    if not row:
+                        fresh.append(record)
                     db.execute("INSERT INTO events(event_type,record_id,revision,record) VALUES (?,?,?,?)",
                                ("update" if row else "ingest", rid, record["revision"], payload))
                 db.execute("INSERT OR REPLACE INTO markdown_sources VALUES (?,?)", (rid, record["source"]))
@@ -506,6 +588,27 @@ class SyncEngine:  # reconciles Markdown files with the store; owns the write-ah
             for record in records.values():
                 self.links.derive(record, db, names)
             self.links.derive_missing(db)
+            self._close_superseded(db)
+            warnings += near.link_all(db, self.state, stored)  # one savepoint per record: a failure is a warning and loses that record's edges, never the save
+            for record in fresh:  # an inference indexed from its file (a killed infer, a rebuilt store) gets the links infer writes in its transaction
+                if record.get("kind") in ("inference", "connection") and graph.servable(record):   # a connection's bundle holds its two ends the same way; one savepoint each: a failure is a warning (infer.violations names the record), never a failed sync
+                    import memrove_v3_infer as infer
+                    db.execute("SAVEPOINT relink")
+                    try:
+                        infer.relink(db, record)
+                        db.execute("RELEASE relink")
+                    except Exception as exc:
+                        db.execute("ROLLBACK TO relink")
+                        db.execute("RELEASE relink")
+                        warnings.append({"source": record.get("source") or record["id"], "reason": f"relink: {type(exc).__name__}: {exc}"})
+            try:  # the author's topic key becomes the attach; a record gone by any path loses its rows (I1, I5). A failure is reported, the sync goes on.
+                for record in fresh:
+                    topics.queue_new(db, record)
+                topics.sync_front(db)
+                topics.sweep(db)
+            except sqlite3.Error as exc:
+                warnings.append({"source": "topics", "reason": f"{type(exc).__name__}: {exc}"})
+            graph.close_orphan_edges(db)  # edges written before a close/forget reached them: end them now
             if known is None:
                 db.execute("DELETE FROM scan_state")
             else:

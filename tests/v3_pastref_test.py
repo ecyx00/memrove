@@ -7,12 +7,10 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "template/.claude/scripts"
 sys.path.insert(0, str(SCRIPTS))
 import memrove_v3_chatlog as chatlog  # noqa: E402
-import memrove_v3_hook as hook  # noqa: E402
 import memrove_v3_pastref as pr  # noqa: E402
 
 os.environ["MEMROVE_DOC_REPOS"] = ""   # the line alone; pointers have their own test
@@ -30,20 +28,6 @@ class TriggerTest(unittest.TestCase):
     def test_ignores_plain_tasks(self):
         for t in ("testleri çalıştır ve hataları düzelt", "add a retry to the fetcher", "bu fonksiyonu yeniden adlandır"):
             self.assertFalse(pr.is_past_reference(t), t)
-
-    def test_hook_line_only_with_a_cue_and_once_per_session(self):
-        import os
-        os.environ.pop("MEMROVE_PASTREF", None)
-        payload = {"prompt": "geçen sefer ne demiştik?", "session_id": "s1"}
-        with tempfile.TemporaryDirectory() as d:
-            self.assertEqual(hook.pastref_line({"prompt": "testleri çalıştır", "session_id": "s1"}, d), "")   # no cue: silent
-            first = hook.pastref_line(payload, d)
-            self.assertTrue(first.startswith(pr.LINE))
-            self.assertLessEqual(len(first), 300)
-            self.assertEqual(hook.pastref_line(payload, d), "")                                      # same session: never again
-            self.assertEqual(hook.pastref_line({**payload, "session_id": "s2"}, d), first)           # new session: once more
-        with patch.dict("os.environ", {"MEMROVE_PASTREF": "0"}):
-            self.assertEqual(hook.pastref_line(payload), "")
 
 
 class RebriefTest(unittest.TestCase):

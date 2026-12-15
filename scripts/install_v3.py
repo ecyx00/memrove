@@ -7,8 +7,10 @@ import json
 import os
 import re
 import shlex
+import shutil
 import sys
 import tempfile
+from datetime import date
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -17,9 +19,9 @@ SCRIPTS = ROOT / "template/.claude/scripts"
 START, END = "<!-- memrove-v3:start -->", "<!-- memrove-v3:end -->"
 EVENTS = ("SessionStart", "UserPromptSubmit", "Stop", "PostToolUse", "PreCompact", "SessionEnd")
 GLOBAL_EVENTS = ("SessionStart", "UserPromptSubmit", "PreCompact", "Stop", "SessionEnd")
-SELECTOR = "MEMROVE_SELECTOR=1 MEMROVE_SELECTOR_WAIT=9 "  # live subagent recall uses the Haiku selector (rec obs-6d845599)
-JIT_EVENTS = (("SubagentStart", None, True, 12), ("PreToolUse", "AskUserQuestion", False, 3), ("PostToolUse", "Write|Edit|MultiEdit", False, 3),
-              ("PreToolUse", "Bash|Agent|Monitor", True, 3))
+# (event, matcher, timeout). No selector env (obs-dc357de8: the Haiku selector is opt-in by env). PreToolUse Agent is the only writer of the brief that
+# SubagentStart recall reads (memrove_v3_subrecall.stash); Bash, Agent and Monitor carry the lesson triggers (memrove_v3_jit._trigger). The deferred subagent recall (jit._deferred) rides the same Bash|Agent|Monitor entry: no extra hook process.
+JIT_EVENTS = (("SubagentStart", None, 12), ("PreToolUse", "AskUserQuestion", 3), ("PreToolUse", "Bash|Agent|Monitor|Write", 3), ("PostToolUse", "Write|Edit|MultiEdit", 3))
 SKILLS = ("memrove", "memrove-doctor")
 WRAPPER_MARK = "# memrove-v3 global wrapper"
 PYTHON = sys.executable  # baked into hook commands and the wrapper; --python overrides
@@ -71,7 +73,7 @@ def is_ours(handler):
 
 def with_hooks(path, command, events, timeouts=None, jit=None):
     """settings JSON with every memrove handler replaced by `command` on `events` (None: just remove ours); `jit` is the jit command
-    wired as JIT_EVENTS lists (the Haiku-selector ones carry the SELECTOR env prefix)."""
+    wired as JIT_EVENTS lists."""
     data = load_json(path)
     hooks = data.setdefault("hooks", {})
     for event in list(hooks):
@@ -84,8 +86,8 @@ def with_hooks(path, command, events, timeouts=None, jit=None):
         if event == "PostToolUse":
             group["matcher"] = "Edit|Write|apply_patch"
         hooks.setdefault(event, []).append(group)
-    for event, matcher, selector, timeout in JIT_EVENTS if command and jit else ():
-        group = {"hooks": [{"type": "command", "command": (SELECTOR if selector else "") + jit, "timeout": timeout}]}
+    for event, matcher, timeout in JIT_EVENTS if command and jit else ():
+        group = {"hooks": [{"type": "command", "command": jit, "timeout": timeout}]}
         if matcher:
             group["matcher"] = matcher
         hooks.setdefault(event, []).append(group)
@@ -112,7 +114,7 @@ def router(text):
 
 def plan(vault, state):
     files = {}
-    for src in sorted(SCRIPTS.glob("memrove_v3*.py")) + [SCRIPTS / n for n in ("kinds.json", "memrove_core.py", "memrove_modeld.py", "memrove_v3_grab_panel.swift")]:
+    for src in sorted(SCRIPTS.glob("memrove_v3*.py")) + [SCRIPTS / n for n in ("kinds.json", "memrove_core.py", "memrove_modeld.py", "memrove_cluster.py", "memrove_v3_grab_panel.swift")]:
         files[".claude/scripts/" + src.name] = src.read_bytes()
     files[".claude/scripts/memrove_v3_cli.py"] = (ROOT / "scripts/memrove_v3.py").read_bytes()
     files["memrove.py"] = (ROOT / "scripts/memrove_entry.py").read_bytes()
@@ -146,7 +148,7 @@ def add_workspace_roots(state, roots):
     write(path, js(cfg))
 
 
-def install(vault, state, plan_only=False, workspace_roots=()):
+def install(vault, state, plan_only=False, workspace_roots=(), reimport_history=False):
     vault, state = Path(vault).resolve(), Path(state).resolve()
     if not vault.is_dir() or state == vault or vault in state.parents:
         raise ValueError("an existing vault and a state directory outside it are required")
@@ -160,14 +162,50 @@ def install(vault, state, plan_only=False, workspace_roots=()):
             write(path, data)
     if workspace_roots:
         add_workspace_roots(state, workspace_roots)
-    write(state / "v3-install.json", js({"version": VERSION, "files": sorted(files)}))
+    first = not (state / "v3-install.json").exists()   # only a first install brings in history: an upgrade never starts a full import (diff-review-31)
     sys.path.insert(0, str(SCRIPTS))
     from memrove_v3_companion import initialize
-    return {"status": "installed", "files": len(files), "trust_review_required": True, "companion": initialize(vault, state)}
+    from memrove_v3_history import request, reset
+    if reimport_history:
+        reset(state)   # the owner asked: marker deleted, request forced (it imports even where chat log data exists)
+    elif first:
+        request(state)   # the hook worker imports past sessions by code on its next drain (no model); an install that already holds chat log data is marked done there
+    write(state / "v3-install.json", js({"version": VERSION, "files": sorted(files)}))   # after the request: a crash between the two leaves `first` true, never a first install without its request
+    return {"status": "installed", "files": len(files), "trust_review_required": True, "companion": initialize(vault, state),
+            "history_import": "queued" if first or reimport_history else "not-first-install"}
+
+
+LAUNCH_LABEL = "com.memrove.reflect"
+
+
+def install_launch_agent(vault, state, agents_dir=None, today=None):
+    """~/Library/LaunchAgents/com.memrove.reflect.plist: the catch-up night (memrove_v3_night) hourly and at load. A different file already there is kept as
+    .bak-<date>. Writes the file only; loading it is the owner's `launchctl bootstrap` (printed in the result)."""
+    import plistlib
+    vault, state = Path(vault).resolve(), Path(state).resolve()
+    path = (Path(agents_dir) if agents_dir else Path.home() / "Library/LaunchAgents") / f"{LAUNCH_LABEL}.plist"
+    home = Path.home()
+    data = plistlib.dumps({
+        "Label": LAUNCH_LABEL,
+        "ProgramArguments": [PYTHON, str(vault / ".claude/scripts/memrove_v3_night.py"), "--vault", str(vault), "--state", str(state)],
+        "StartInterval": 3600, "RunAtLoad": True,
+        "EnvironmentVariables": {"MEMROVE_READER": "local", "PATH": f"/opt/homebrew/bin:/usr/local/bin:{home}/.local/bin:/usr/bin:/bin"},
+        "StandardOutPath": str(state / "night.log"), "StandardErrorPath": str(state / "night.log")})
+    out = {"plist": str(path), "status": "unchanged"}
+    if not (path.exists() and path.read_bytes() == data):
+        if path.exists():
+            bak = path.with_name(f"{path.name}.bak-{today or date.today().isoformat()}")
+            if not bak.exists():   # a second run the same day must not replace the first backup (the hand-made file) with our own plist
+                shutil.copy2(path, bak)
+            out["backup"] = str(bak)
+        write(path, data)
+        out["status"] = "written"
+    out["load_with"] = f"launchctl bootout gui/$(id -u) {path} 2>/dev/null; launchctl bootstrap gui/$(id -u) {path}"
+    return out
 
 
 def install_wrapper(vault, state, uninstall=False, bin_dir=None):
-    """~/.local/bin/memrove forwarding to the CLI for this vault and state; never overwrites a foreign file."""
+    """~/.local/bin/memrove forwarding to the CLI installed in this vault (not the repo checkout: a commit or a half-edited file in the repo never runs against the live store before an install); never overwrites a foreign file."""
     path = (Path(bin_dir) if bin_dir else Path.home() / ".local/bin") / "memrove"
     mine = path.is_file() and WRAPPER_MARK in path.read_text(errors="ignore")
     if uninstall:
@@ -179,7 +217,7 @@ def install_wrapper(vault, state, uninstall=False, bin_dir=None):
     q = shlex.quote
     write(path, f"""#!/bin/sh
 {WRAPPER_MARK}
-exec {q(PYTHON)} {q(str(ROOT / "scripts/memrove_v3.py"))} --vault {q(str(Path(vault).resolve()))} --state {q(str(state))} "$@"
+exec {q(PYTHON)} {q(str(Path(vault).resolve() / ".claude/scripts/memrove_v3_cli.py"))} --vault {q(str(Path(vault).resolve()))} --state {q(str(state))} "$@"
 """.encode())
     path.chmod(0o755)
     return str(path)
@@ -218,6 +256,8 @@ def main():
     ap.add_argument("--uninstall", action="store_true", help="with --global: remove the hook and the wrapper")
     ap.add_argument("--workspace-root", action="append", default=[], metavar="DIR",
                     help="a folder whose direct subfolders are separate projects (e.g. a work vault root); repeatable; written to <state>/project-config.json")
+    ap.add_argument("--reimport-history", action="store_true", help="run the one-time history import again (deletes <state>/history-import.json and queues it, even where the chat log already holds data)")
+    ap.add_argument("--launch-agent", action="store_true", help="macOS: write ~/Library/LaunchAgents/com.memrove.reflect.plist (catch-up night, hourly and at load); never runs launchctl")
     ap.add_argument("--python", metavar="EXE", help="interpreter baked into hook commands and the wrapper (default: the one running this script)")
     args = ap.parse_args()
     global PYTHON
@@ -239,7 +279,14 @@ def main():
         if args.global_mode and not args.uninstall and not args.plan:
             install(args.vault, state, False, args.workspace_root)  # the global hook runs the vault's scripts, so install them first
         result = (install_global(args.vault, state, args.uninstall, plan_only=args.plan) if args.global_mode
-                  else install(args.vault, state, args.plan, args.workspace_root))
+                  else install(args.vault, state, args.plan, args.workspace_root, args.reimport_history))
+        if args.launch_agent:
+            if sys.platform != "darwin":
+                raise ValueError("--launch-agent is for macOS (launchd)")
+            if args.global_mode and args.uninstall:
+                raise ValueError("--launch-agent does not combine with --uninstall")
+            result["launch_agent"] = ({"plan": str(Path.home() / f"Library/LaunchAgents/{LAUNCH_LABEL}.plist")} if args.plan
+                                      else install_launch_agent(args.vault, state))
         print(json.dumps(result))
         return 0
     except Exception as exc:

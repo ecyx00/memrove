@@ -240,9 +240,9 @@ def plan(text, name, limit, pointer):
             'moved_entries': len(moved_blocks), 'moved_history': bool(history_moved)}
 
 
-def _write(path, text):
+def _write(path, text, expect=None):
     from memrove_v3_sync import atomic
-    atomic(path, text)
+    return atomic(path, text, expect)
 
 
 def _inside(path, vault):
@@ -415,25 +415,34 @@ def _compact_files(vault, target, configured, dry_run=False, now=None):
                 existing += newline
             archive_written = existing + ''.join(added)
             _write(archive, archive_written)
-            # Compare-and-swap: a concurrent edit of the live file wins and the archive returns
-            # to its previous bytes, so no text is ever held only by the archive or lost.
-            if path.read_bytes() != raw:
-                # #193: Roll back only if the archive still holds this invocation's exact write.
-                # A concurrent caller that already committed its own archive is never reverted.
-                if archive.exists() and archive.read_bytes() == archive_written.encode('utf-8'):
-                    if previous is None:
-                        archive.unlink()
-                    else:
-                        _write(archive, previous.decode('utf-8'))
-                report.pop('backup', None)
-                files[name] = dict(report, status='conflict', reason='file changed during compaction; nothing moved, retry')
-                continue
+        # Compare-and-swap: a concurrent edit of the live file wins and the archive returns
+        # to its previous bytes, so no text is ever held only by the archive or lost.
+        # Checked after the archive write and again inside the live write, right before its rename.
+        def rollback():
+            # #193: Roll back only if the archive still holds this invocation's exact write.
+            # A concurrent caller that already committed its own archive is never reverted.
+            if added and archive.exists() and archive.read_bytes() == archive_written.encode('utf-8'):
+                if previous is None:
+                    archive.unlink()
+                else:
+                    _write(archive, previous.decode('utf-8'))
+        try:
+            conflict = bool(added) and path.read_bytes() != raw
+            if not conflict and result is not None:
+                conflict = not _write(path, result['live'], raw)
+        except BaseException:  # a raise after the archive write (temp file, fsync): else the rerun moves the same text again
+            rollback()
+            raise
+        if conflict:
+            rollback()
+            report.pop('backup', None)
+            files[name] = dict(report, status='conflict', reason='file changed during compaction; nothing moved, retry')
+            continue
         if result is None:
             files[name] = dict(report, status='needs_rewrite',
                                reason='No Previous/Closed section and no older dated entry to move; full file backed up to '
                                       'the archive. Rewrite the file within the limit.')
             continue
-        _write(path, result['live'])
         files[name] = dict(report, status='compacted')
     statuses = {entry['status'] for entry in files.values()}
     still_over = any(entry.get('within_limit_after') is False for entry in files.values())

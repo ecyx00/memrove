@@ -19,6 +19,7 @@ SUBDIRS = ("state", "audits", "research", "design", "handoff", "decisions")
 ROOTS_ENV = "MEMROVE_DOC_REPOS"   # os.pathsep-separated repo dirs or globs (~/Projects/*); default: none
 SLOTS = 3
 MAX_BYTES = 400_000
+INDEX_MAX = 5_000_000   # shortcut: a doc longer than this is cut when indexed (its tail is not searchable); the old 400,000 cut hid the tail of a 540 KB write-up. Upgrade by indexing in slices.
 HEAD = re.compile(r"^#{1,4}\s+(.*)$")
 DAY = re.compile(r"(\d{4}-\d{2}-\d{2})")
 
@@ -76,6 +77,8 @@ def _db(state):
 def refresh(db):
     """Re-index files whose mtime changed, drop the vanished ones. -> files (re)indexed."""
     seen, n = {}, 0
+    if not repos():   # no repos named (a hook without the env): the index is kept as it is, not emptied and rebuilt in 30 s on the next call; readers return nothing meanwhile
+        return 0
     if not db.in_transaction:
         db.execute("BEGIN IMMEDIATE")  # parallel searches refresh one at a time, not on the same stale file list
     for p in files():
@@ -92,7 +95,7 @@ def refresh(db):
         if path not in seen:
             continue
         try:
-            text = Path(path).read_text(errors="replace")[:MAX_BYTES]
+            text = Path(path).read_text(errors="replace")[:INDEX_MAX]
         except OSError:
             continue
         m = DAY.match(Path(path).name)
@@ -112,7 +115,7 @@ def refresh(db):
 def handles(state, query, slots=SLOTS):
     """-> [`doc|date|path|heading|snippet`], best section of each of the top `slots` files."""
     t = cs.terms(query)
-    if not t:
+    if not t or not repos():
         return []
     db = _db(state)
     try:
@@ -178,7 +181,7 @@ def _ranked(state, prompt, cwd=None, min_overlap=2):
     """-> ([(path, date, shared words)] ranked, distinctive words) for docs sharing >= `min_overlap` distinctive prompt words.
     Words in over a fifth of the sections carry no signal and are dropped. Order: the cwd's repo, then more shared words, then newer."""
     words = [w for w in dict.fromkeys(cs.WORD.findall(cs.fold(prompt or ""))) if len(w) >= 4][:40]
-    if not words:
+    if not words or not repos():
         return [], []
     db = _db(state)
     try:
@@ -226,7 +229,10 @@ GROUPS = ("design", "research", "state")
 def _records(state, words, project=None, n=10, min_overlap=2):
     """-> up to `n` lines `id date kind | text` of live decision and rejected records sharing >= `min_overlap` of `words`.
     Superseded ones (status, a later record's `supersedes`, a supersedes edge) are left out. Order: the project's, more shared words, newer."""
-    db = sqlite3.connect(f"file:{Path(state) / 'memory.sqlite3'}?mode=ro", uri=True)
+    try:
+        db = sqlite3.connect(f"file:{Path(state) / 'memory.sqlite3'}?mode=ro", uri=True)
+    except sqlite3.Error:   # no store yet: the docs list stands alone
+        return []
     try:
         recs = [json.loads(p) for (p,) in db.execute("SELECT payload FROM records")]
         try:
@@ -253,27 +259,42 @@ def _records(state, words, project=None, n=10, min_overlap=2):
             for *_, r, t in out[:n]]
 
 
-def _scored(state, topic, cwd=None, min_overlap=2):
+def root_of(name):
+    """The indexed repo whose directory is called `name` (case-folded), else None: how `--project` becomes a root."""
+    return next((r for r in repos() if r.name.lower() == str(name or "").lower()), None)
+
+
+def _scored(state, topic, cwd=None, min_overlap=2, words=None, home=None):
     """-> ([(path, date)] best first, distinctive words) for the brief: like `_ranked`, but a word matches by its stem (`engine` finds
     `engines`), 3-letter words and names with digits count (`sft`, `27b`), and a doc scores the idf sum of its words, each doubled when it is
     in the file name or a heading and grown by the log of its sections that hold it (a doc about the topic mentions it throughout);
     the sum is scaled by the share of the topic words the doc holds, so a long doc with two words stays below a focused one. Order: the cwd's repo, then score, then newer."""
-    words = [w for w in dict.fromkeys(cs.WORD.findall(cs.fold(topic or ""))) if len(w) >= 3][:40]
-    if not words:
+    words = words or [w for w in dict.fromkeys(cs.WORD.findall(cs.fold(topic or ""))) if len(w) >= 3][:40]
+    if not words or not repos():
         return [], []
     stem = lambda w: w[:cs.STEM] if len(w) > cs.STEM else w
+    home = _home(cwd) if home is None else home
     db = _db(state)
     try:
         refresh(db)
         total = db.execute("SELECT count(*) FROM s").fetchone()[0]
-        keep, idf, hit = [], {}, {}
+        here = sum(p.startswith(tuple(home)) for (p,) in db.execute("SELECT path FROM s")) if home else 0
+        cand = []   # (word, its sections, idf, distinctive)
         for w in words:
             rows = db.execute("SELECT s.path, s.date, fts.head AS h FROM fts JOIN s ON s.id = fts.rowid WHERE fts MATCH ?",
                               (f'"{stem(w)}"*',)).fetchall()
-            if not 0 < len(rows) <= max(total // 5, 20):
-                continue
+            near = sum(r["path"].startswith(tuple(home)) for r in rows)   # counted in the asking repo too: `state` is common everywhere, not in a repo that names it once
+            if 0 < len(rows) <= max(total // 5, 20):
+                cand.append((w, rows, math.log(total / len(rows)), True))
+            elif 0 < near <= max(here // 5, 20):
+                cand.append((w, rows, math.log(here / near), True))
+            elif 0 < near < here:
+                cand.append((w, rows, math.log(here / near), False))
+        strong = [c for c in cand if c[3]]
+        keep, idf, hit = [], {}, {}
+        for w, rows, v, _ in (strong if len(strong) >= min_overlap else cand):   # too few distinctive words: the repo's own common words count (`implicit state` in a repo full of `state`)
             keep.append(w)
-            idf[w] = math.log(total / len(rows))
+            idf[w] = v
             for r in rows:
                 e = hit.setdefault(r["path"], [r["date"], {}])
                 in_head = any(t.startswith(stem(w)) for t in cs.WORD.findall(r["h"]))
@@ -281,7 +302,6 @@ def _scored(state, topic, cwd=None, min_overlap=2):
                 e[1][w] = (n + 1, max(head, 2 if in_head else 1))
     finally:
         db.close()
-    home = _home(cwd)
     ranked = sorted(((p, d, len(m) / len(keep) * sum(idf[w] * k * (1 + math.log(n)) for w, (n, k) in m.items())) for p, (d, m) in hit.items() if len(m) >= min_overlap),
                     key=lambda x: (not any(x[0].startswith(h) for h in home), -x[2], [-ord(c) for c in x[1]]))
     return [(p, d) for p, d, _ in ranked], keep
@@ -290,8 +310,19 @@ def _scored(state, topic, cwd=None, min_overlap=2):
 def brief(state, topic, cwd=None, project=None, n=30):
     """The reading list of one topic: doc pointers grouped by docs/<design|research|state>, the cwd's repo first and newest first in a group,
     other repos after (marked), then the live decision records. Pointers only, 0 LLM calls, read-only."""
-    ranked, keep = _scored(state, topic, cwd)
-    home = _home(cwd)
+    words = [w for w in dict.fromkeys(cs.WORD.findall(cs.fold(topic or ""))) if len(w) >= 3][:40]
+    named = [r for r in repos() if r.name.lower() in words]   # a topic word that names an indexed repo picks that repo as home, like --cwd inside it
+    home = [str(r / "docs") + os.sep for r in named] or _home(cwd)
+    rest = [w for w in words if not any(r.name.lower() == w for r in named)]
+    if named and not rest:   # a bare project topic: that repo's docs, newest first (nothing to score)
+        db = _db(state)
+        try:
+            refresh(db)
+            ranked, keep = sorted(((p, d) for p, d in db.execute("SELECT DISTINCT path, date FROM s") if p.startswith(tuple(home))), key=lambda x: x[1], reverse=True), []
+        finally:
+            db.close()
+    else:
+        ranked, keep = _scored(state, topic, cwd, min(2, len(rest or words)), rest or words, home)
     groups, side, shown = {}, 0, 0
     for p, d in ranked:   # design and research fill the list first; state and other folders (sweeps, logs) take at most a third of it
         root = next((h for h in home if p.startswith(h)), None)
@@ -322,4 +353,7 @@ def brief(state, topic, cwd=None, project=None, n=30):
     if recs:
         out.append("decision records:")
         out += [f"- {x}" for x in recs]
+        import memrove_v3_connect as connect
+        import memrove_v3_exposure as ex
+        out += connect.serve(state, [x.split(" ", 1)[0] for x in recs], session=ex.env_session())   # connections of the records above, built from both ends now
     return "\n".join(out)

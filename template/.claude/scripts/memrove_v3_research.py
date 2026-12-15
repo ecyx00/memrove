@@ -7,11 +7,14 @@ in the report that gives it. Items merge only on the same id (same URL) or, for 
 with exactly one URL candidate of the same kind. A wrong merge is worse than a duplicate.
 """
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import date
 import hashlib
 import json
 import os
 import re
+import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -142,21 +145,45 @@ def _catalog_path(vault):
     return Path(vault) / "wiki" / "_sources" / "catalog.json"
 
 
+@contextmanager
+def catalog_lock(vault):
+    """Every read-modify-write of catalog.json holds this (captures, rebuild, archive); not reentrant. The OS frees it on death."""
+    import memrove_v3_chatlog as chatlog
+    path = _catalog_path(vault)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with chatlog.lock(None, wait=True, path=path.with_name(path.name + ".lock")) as held:
+        if not held:
+            raise OSError("could not lock " + str(path))
+        yield
+
+
+def read_catalog(vault):
+    """The catalog, or None when there is none yet. A file that cannot be read or parsed raises: callers write the catalog back, and an
+    empty stand-in would replace every item in it."""
+    try:
+        return json.loads(_catalog_path(vault).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+
+
 def _write_catalog(vault, cat):
     path = _catalog_path(vault)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(cat, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    fd, tmp = tempfile.mkstemp(prefix=".catalog-", dir=path.parent)   # own name per writer: two writers never share one
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+        f.write(json.dumps(cat, ensure_ascii=False, indent=1) + "\n")
     os.replace(tmp, path)
 
 
 def add_capture(vault, cap):
     """cap: id, kind, title, url, card, reason (verbatim), snapshot, visibility. Adds an item with origin: grab, or, when a report
     already named the same id, a `captures` entry on that item. Idempotent per card."""
-    try:
-        cat = json.loads(_catalog_path(vault).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        cat = {"generated": date.today().isoformat(), "reports": 0, "items": []}
+    with catalog_lock(vault):
+        return _add_capture(vault, cap)
+
+
+def _add_capture(vault, cap):
+    cat = read_catalog(vault) or {"generated": date.today().isoformat(), "reports": 0, "items": []}
     entry = {"card": cap["card"], "url": cap.get("url"), "reason": cap.get("reason") or "", "snapshot": cap.get("snapshot")}
     it = next((i for i in cat["items"] if i["id"] == cap["id"]), None)
     if it is None:
@@ -242,8 +269,10 @@ def _chunks(text):
 def _parse(text):
     m = re.search(r"\[.*\]", text or "", re.S)
     try:
-        data = json.loads(m.group(0)) if m else []
+        data = json.loads(m.group(0)) if m else None
     except ValueError:
+        return None
+    if not isinstance(data, list):   # a reply without a JSON array (a refusal, an error text) is a failed call, never "no artifacts"
         return None
     return [d for d in data if isinstance(d, dict) and d.get("name")]
 
@@ -256,9 +285,13 @@ def extract(path, vault, state, runner):
     raw = []
     for n, chunk in enumerate(_chunks(text)):
         cf = cache / (hashlib.sha1((EXTRACT_SYSTEM + chunk).encode()).hexdigest() + ".json")
-        if cf.exists():
-            raw += json.loads(cf.read_text())
-            continue
+        try:
+            cached = json.loads(cf.read_text())
+            if isinstance(cached, list):
+                raw += cached
+                continue
+        except (OSError, ValueError):   # missing or torn: ask again
+            pass
         for attempt in (0, 1):
             out, err = _call(runner, vault, state, EXTRACT_MODEL, "research-catalog", EXTRACT_SYSTEM, chunk, f"{slug_of(path)}#{n}.{attempt}")
             items = _parse(out) if not err else None
@@ -266,7 +299,9 @@ def extract(path, vault, state, runner):
                 break
         if items is None:
             raise RuntimeError(f"extraction failed for {path}: {err or 'bad JSON'}")
-        cf.write_text(json.dumps(items, ensure_ascii=False))
+        tmp = cf.with_name(f"{cf.name}.{os.getpid()}.{threading.get_ident()}.tmp")   # 4 threads, several processes: atomic, own name
+        tmp.write_text(json.dumps(items, ensure_ascii=False))
+        os.replace(tmp, cf)
         raw += items
     return raw, text
 
@@ -315,11 +350,11 @@ def catalog(vault, state, runner=None, workers=4, paths=None):
     if errs:
         raise RuntimeError("catalog fails its own check:\n" + "\n".join(errs[:20]))
     out = Path(vault) / "wiki" / "_sources"
-    try:
-        cat["items"] = keep_captures(json.loads(_catalog_path(vault).read_text(encoding="utf-8"))["items"], cat["items"])
-    except (OSError, ValueError, KeyError):
-        pass
-    _write_catalog(vault, cat)
+    with catalog_lock(vault):   # captures that landed while the reports were read are merged in, not replaced
+        old = read_catalog(vault)
+        if old is not None:
+            cat["items"] = keep_captures(old["items"], cat["items"])
+        _write_catalog(vault, cat)
     by_kind = {k: sum(1 for i in items if i["kind"] == k) for k in KINDS}
     return {"items": len(items), "by_kind": by_kind, "with_url": sum(1 for i in items if i["url"]),
             "mentions": sum(len(i["mentions"]) for i in items), "dropped": dropped, "reports": len(todo), "path": str(out / "catalog.json")}

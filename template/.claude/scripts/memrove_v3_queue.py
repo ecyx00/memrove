@@ -13,8 +13,8 @@ DEFAULT_CAP, DEFAULT_TRIES, DEFAULT_IDLE_S = 40, 3, 1800
 # been quiet for J2_TAIL_S (the tail is flushed then). SessionEnd always flushes. Without this a long session paid one call per tiny delta.
 DEFAULT_MIN_CHARS, DEFAULT_TAIL_S = 3000, 4 * 3600
 # Shares of the daily cap. J2 (threads, session cards: what SessionStart shows) may use all of it; every other job leaves J2's reserve untouched,
-# J3/J4/evaluators also leave J1's, and J4 alone never takes more than its share (and run_jobs lets it run only when no J2 window is due). llm-config.json may override each as a 0..1 fraction.
-DEFAULT_SHARES = {"j2_reserve": 0.5, "j1_reserve": 0.15, "j4_share": 0.10}
+# J3/J4/evaluators also leave J1's, and J4 and the subject cards never take more than their share (and run_jobs lets it run only when no J2 window is due). llm-config.json may override each as a 0..1 fraction.
+DEFAULT_SHARES = {"j2_reserve": 0.5, "j1_reserve": 0.15, "j4_share": 0.10, "subcard_share": 0.15}
 
 
 def config(state):
@@ -37,12 +37,34 @@ def config(state):
     return cfg
 
 
+def flag(state, name, default=False):
+    """A boolean switch in state/llm-config.json. The default applies only when the file or the key is missing; a present value is on only when exactly true,
+    so "false", 0 and null are off. default False (`graph_relates`, `card_job`: Haiku jobs that are off): junk stays off. default True (`j2_records`: J2 authors
+    decision/rejected/lesson records) fails closed: an unreadable file, bad JSON or a non-boolean value is off, and is kept as the last error (doctor shows it)."""
+    try:
+        cfg = json.loads((Path(state) / "llm-config.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return default
+    except (OSError, ValueError) as e:
+        cfg, err = None, e
+    else:
+        err = None if isinstance(cfg, dict) else ValueError("llm-config.json is not an object")
+    if err is None and name not in cfg:
+        return default
+    v = cfg.get(name) if err is None else None
+    if default and (err is not None or not isinstance(v, bool)):
+        record_error(state, "flag", err or ValueError(f"llm-config.json {name} is not true or false: {v!r}"))
+    return v is True
+
+
 def allowed(state, job, usage):
     """May `job` make one more call today? usage = {"calls": n, "by_job": {job: n}}. Priority: j2 > j1 > everything else (j3, j4, evaluators)."""
     cfg, by = config(state), usage.get("by_job") or {}
     cap, total = cfg["daily_cap"], usage.get("calls", 0)
     if job == "j2":
         return total < cap
+    if job == "subcard" and by.get("subcard", 0) >= math.ceil(cap * cfg["subcard_share"]):   # the cards never starve the jobs after them in run_jobs
+        return False
     held = max(0, math.ceil(cap * cfg["j2_reserve"]) - by.get("j2", 0))
     if job not in ("j1", "card"):   # a handoff card is one call per session, as urgent as J1
         held += max(0, math.ceil(cap * cfg["j1_reserve"]) - by.get("j1", 0))
@@ -91,13 +113,27 @@ def record_error(state, where, exc):
         pass
 
 
+def refusal(err):
+    """The model declined the text: the one rule for J2, subcard and chattree."""
+    low = (err or "").lower()
+    return "can't help with this" in low or "usage policy" in low or "/aup" in low
+
+
+def verdict(err):
+    """Is a failed call's `err` the model's verdict on the text (an unparsable answer, a refusal) rather than an outage (auth, rate limit, timeout, exit)?
+    Only a verdict counts as a try and may move a cursor; an outage says nothing about the text and is retried."""
+    return err == "unparsable" or refusal(err)
+
+
 def window_failed(state, sid, cursor, to, project, err):
-    """One failed J2 window. -> True when it just reached max_tries: it is quarantined (listed, skipped) and the caller moves the cursor past it."""
+    """One failed J2 window. -> True when it just reached max_tries: it is quarantined (listed, skipped) and the caller moves the cursor past it.
+    An outage (not verdict(err)) is recorded as the last error but is no try."""
     q, key = _load(state), f"{sid}:{cursor}"
-    q["tries"][key] = q["tries"].get(key, 0) + 1
+    if verdict(err):
+        q["tries"][key] = q["tries"].get(key, 0) + 1
     q["last_error"] = {"at": time.time(), "where": "j2", "error": (err or "no-usable-answer")[:300], "msg": f"session {sid[:12]} window @{cursor}"}
     __import__("memrove_v3_heartbeat").stamp(state, "j2_records", err or "no-usable-answer")
-    gone = q["tries"][key] >= config(state)["max_tries"]
+    gone = verdict(err) and q["tries"][key] >= config(state)["max_tries"]
     if gone:
         q["quarantine"].append({"session": sid, "project": project, "from": cursor, "to": to, "tries": q["tries"].pop(key),
                                 "err": err or "no-usable-answer", "at": time.time()})

@@ -39,11 +39,11 @@ def root(state):
 # ---- lock -----------------------------------------------------------------------------------------------------------
 
 @contextmanager
-def lock(state, wait=False):
-    """Exclusive owner of the chat. Yields True when held, False when another process owns it (wait=False). The OS frees it on death."""
-    d = root(state)
-    d.mkdir(parents=True, exist_ok=True)
-    f = open(d / "lock", "a+")
+def lock(state, wait=False, name="lock", path=None):
+    """Exclusive owner of the chat (the file `name` in it, or `path`: another lane's own lock file). Yields True when held, False when another process owns it (wait=False). The OS frees it on death."""
+    path = Path(path) if path else root(state) / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    f = open(path, "a+")
     got = False
     try:
         try:
@@ -113,11 +113,56 @@ def hidden(state_or_dir, which="chat"):
 
 
 def hide(state, chat=(), imports=()):
-    cur = _load_json(root(state) / "hidden.json", {})
-    for k, ids in (("chat", chat), ("imports", imports)):
-        cur[k] = sorted(set(cur.get(k, ())) | set(ids), key=str)
-    root(state).mkdir(parents=True, exist_ok=True)
-    write_json(root(state) / "hidden.json", cur)
+    with lock(state, wait=True, name="hidden.lock") as got:  # read-modify-write: two forgets at once must both land (it is not the chat lock: a long ingest must not stall a forget)
+        if not got:
+            raise OSError("hidden.lock not acquired")
+        cur = _load_json(root(state) / "hidden.json", {})
+        for k, ids in (("chat", chat), ("imports", imports)):
+            cur[k] = sorted(set(cur.get(k, ())) | set(ids), key=str)
+        write_json(root(state) / "hidden.json", cur)
+    __import__("memrove_v3_chattree").scrub(state, chat)   # derived stores keep text too: summary tree, subjects.db, cards.db; each step is idempotent and an error is not swallowed
+    __import__("memrove_v3_subject").scrub(state, chat, imports)
+    if (root(state) / "cards.db").exists():   # a forgotten message must not stay in a subject card (the next card build prunes too)
+        __import__("memrove_v3_subcard").prune_all(state)
+
+
+def erase(state, ids):
+    """Blank the text of messages in memrove's own copy of the log (the day files): the line stays with its id, `k`, date and source (ids are positions; `k` keeps a re-ingest from adding it again),
+    its text is gone. The one edit this log allows. The transcripts under ~/.claude and ~/.codex are never touched. The ids must be hidden first (hide). Raises OSError when the chat is busy
+    (an ingest holds the lock: retry). -> messages blanked."""
+    ids = set(ids)
+    if not ids <= hidden(state, "chat"):
+        raise ValueError("hide the messages first (chatlog.hide)")
+    n = 0
+    with lock(state) as got:
+        if not got:
+            raise OSError("the chat log is busy (an ingest holds its lock): try again")
+        for path in _files(root(state)):
+            out, changed = [], False
+            with open(path, "rb") as f:
+                for raw in f:
+                    r = None
+                    m = _LEAD_ID.match(raw)   # one regex per line, then a set lookup: a whole-source erase is lines + ids, not lines x ids (diff-review-35)
+                    if m and int(m.group(1)) in ids:
+                        try:
+                            r = json.loads(raw.decode("utf-8", errors="replace"))
+                        except ValueError:
+                            r = None
+                    if isinstance(r, dict) and r.get("i") in ids and r.get("text"):
+                        r["text"], r["size"] = "", 0
+                        raw, changed, n = (json.dumps(r, ensure_ascii=False) + "\n").encode("utf-8"), True, n + 1
+                    out.append(raw)
+            if changed:
+                tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+                with open(tmp, "wb") as f:
+                    f.write(b"".join(out))
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, path)
+    return n
+
+
+_LEAD_ID = re.compile(rb'^\{"i": (-?\d+),')
 
 
 def read_file(path, want=None):
@@ -203,7 +248,7 @@ def append(state, items, today=None):
     for it in items:
         rec = {"i": nxt, "kind": it["kind"], "text": it["text"], "size": len((it["kind"] + ": " + it["text"]).encode("utf-8")),
                "date": it["date"]}
-        for k in ("src", "k", "probe", "proj"):
+        for k in ("src", "k", "probe", "proj", "sid"):
             if it.get(k):
                 rec[k] = it[k]
         blob.append(json.dumps(rec, ensure_ascii=False) + "\n")
@@ -425,6 +470,11 @@ def opted_out(src, path):
         return False
 
 
+def session_of(src, path):
+    """The session key of a source file: the transcript's session id (Claude, Codex: the file name; Antigravity: its brain folder)."""
+    return Path(path).parents[2].name if src == "antigravity" else Path(path).stem[-36:]
+
+
 def source_files(home):
     home = Path(home)
     yield from (("claude", p, claude_source) for p in sorted(home.glob(".claude/projects/*/*.jsonl")))
@@ -451,6 +501,12 @@ def write_json(path, data):
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, path)
+    for old in path.parent.glob(f"{path.name}.*.tmp"):  # a writer killed between open and replace leaves its pid-named temp file behind
+        try:
+            if time.time() - old.stat().st_mtime > 3600:
+                old.unlink()
+        except FileNotFoundError:  # another writer finished first
+            pass
 
 
 def _seen(d):
@@ -503,7 +559,7 @@ def ingest(state, home=None, since=None, limit=None, lean_before=None):
         if opted_out(src, path):
             continue
         proj = _project_of(src, path)
-        cands += [dict(m, src=src, order=n, proj=proj) for m in msgs if not floor or m["ts"] >= floor]
+        cands += [dict(m, src=src, order=n, proj=proj, sid=session_of(src, path)) for m in msgs if not floor or m["ts"] >= floor]
     cands.sort(key=lambda m: (m["ts"], m["order"]))
     stats, items, fresh, pastes = {}, [], [], set()
     for m in cands:
@@ -531,7 +587,7 @@ def ingest(state, home=None, since=None, limit=None, lean_before=None):
         row[1] += len(pieces)
         for j, piece in enumerate(pieces):
             items.append({"kind": m["kind"], "text": piece, "date": m["ts"].isoformat(timespec="seconds"), "src": m["src"],
-                          "k": m["k"] + (f"#{j}" if j else ""), **({"probe": True} if m.get("probe") else {}), **({"proj": m["proj"]} if m.get("proj") else {})})
+                          "k": m["k"] + (f"#{j}" if j else ""), **({"probe": True} if m.get("probe") else {}), **({"proj": m["proj"]} if m.get("proj") else {}), "sid": m["sid"]})
     if limit is not None:
         # keep whole source messages: cut the item list at a message boundary
         keep, seen_k = [], set()

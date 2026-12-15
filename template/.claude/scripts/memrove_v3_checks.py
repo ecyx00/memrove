@@ -5,8 +5,11 @@ import json
 import re
 import shlex
 import subprocess
+import sys
 import time
 from pathlib import Path
+
+from memrove_v3_kinds import NON_SERVABLE_SQL
 
 ALLOWED = {"test", "grep", "rg", "ls", "stat", "cat", "head", "jq", "hintmap", "claude", "memrove", "python3", "sqlite3"}
 MEMROVE_WRITES = {"sync", "remember", "backfill", "init", "restore", "backup", "grab", "graph"}
@@ -64,14 +67,14 @@ def validate(cmd):
 
 
 def run(cmd, timeout=TIMEOUT):
-    """-> (ok, why). Runs in the home directory, so checks use absolute or ~ paths."""
+    """-> (ok, why); ok is None when the run timed out (unknown: a slow disk is not a verdict, and the write-time dry run still refuses it). Runs in the home directory, so checks use absolute or ~ paths."""
     bad = validate(cmd)
     if bad:
         return False, bad
     try:
         p = subprocess.run(["bash", "-c", cmd], cwd=Path.home(), capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
-        return False, f"timed out after {timeout}s"
+        return None, f"timed out after {timeout}s"
     if p.returncode:
         return False, f"exit {p.returncode}: {(p.stderr or p.stdout).strip()[:200]}"
     return True, ""
@@ -82,7 +85,7 @@ def _active(store):
     with store._connect() as db:
         gone = {v for (v,) in db.execute("SELECT DISTINCT j.value FROM records, json_each(payload,'$.supersedes') j")}
         rows = db.execute("SELECT id, payload FROM records WHERE json_extract(payload,'$.check') IS NOT NULL "
-                          "AND coalesce(json_extract(payload,'$.status'),'active') NOT IN ('retired','rejected','dropped_llm','deleted_by_user','source_missing','superseded')").fetchall()
+                          "AND coalesce(json_extract(payload,'$.status'),'active') NOT IN (" + NON_SERVABLE_SQL + ")").fetchall()
     out = {}
     for rid, raw in rows:
         r = json.loads(raw)
@@ -104,11 +107,26 @@ def run_all(store, state, projects=None):
     cache = {k: v for k, v in cache.items() if k in active}  # superseded or retired records leave the cache
     for rid, (project, cmd) in active.items():
         if projects is None or project in projects:
+            was = cache.get(rid) or {}
             ok, why = run(cmd)
+            if ok is None and was.get("check") == cmd:   # a timeout keeps the last verdict of the same check (its `since` too); only `why` and `at` move
+                cache[rid] = {**was, "why": why, "at": time.time()}
+                continue
             cache[rid] = {"ok": ok, "why": why, "at": time.time(), "check": cmd, "project": project}
+            if ok is False:   # since: when it started to fail (a review row's key)
+                cache[rid]["since"] = was["since"] if was.get("since") and was.get("ok") is False and was.get("check") == cmd else time.time()
     tmp = Path(state) / (CACHE + ".tmp")
     tmp.write_text(json.dumps(cache), encoding="utf-8")
     tmp.replace(Path(state) / CACHE)
+    try:  # a premise whose check turns failing raises review rows for what rests on it (the scan repeats this from the cache)
+        import memrove_v3_graph as graph
+        import memrove_v3_revise as revise
+        with store._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            graph.ensure(db)
+            revise.sync_checks(db, cache)
+    except Exception as exc:  # retryable: the nightly scan reads the same cache
+        print(f"memrove: review rows for failing checks not written ({type(exc).__name__}); the next scan retries", file=sys.stderr)
     return cache
 
 
@@ -120,7 +138,7 @@ def forget(state, ids):
 
 
 def failing(state):
-    return {k: v for k, v in _read(state).items() if not v.get("ok")}
+    return {k: v for k, v in _read(state).items() if v.get("ok") is False}
 
 
 def notice(state):

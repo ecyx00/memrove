@@ -47,6 +47,25 @@ class LessonQualityTest(Base):
         self.assertEqual((r['reuse'], r['extraction_confidence'], r['source_reliability'], r['assessment_state'], r['egress']),
                          (OUT['reuse'], 0.5, 0.4, 'not_assessed', 'external_ok'))
 
+    def test_j2_records_switch_off_writes_no_record_and_no_llm_papercut_but_the_note(self):
+        (self.state / 'llm-config.json').write_text('{"j2_records": false}', encoding='utf-8')
+        tp = self.root / 'sB.jsonl'
+        tp.write_text(line(type='user', message={'content': 'x ' + EVID}), encoding='utf-8')
+        self.reply['j2'] = {'did': ['schema'], 'decisions': ['Use SQLite for local state'], 'rejected': ['Postgres server'], 'open': [], 'outcomes': [OUT],
+                            'papercuts': ['running the tests -> the runner timed out -> slow disk']}
+        ev = {'event': 'SessionEnd', 'session': 'sB', 'transcript_path': str(tp), 'project': 'repo', 'at': 1}
+        self.assertEqual(llm.session_notes(self.engine, self.vault, self.state, [ev]), 1)
+        ids = list(self.records())
+        self.assertEqual([i for i in ids if i[:2] in ('p-', 'l-', 'pc')], [])
+        self.assertEqual([r for r in self.records().values() if r.get('verified_by') == 'llm'], [])
+        self.assertEqual(len([i for i in ids if i.startswith('n-')]), 1)   # the session note stays
+        self.assertIn('Use SQLite for local state', next((self.vault / 'notes/sessions').glob('*.md')).read_text(encoding='utf-8'))
+        (self.state / 'llm-config.json').unlink()   # the default is on: the same window writes them
+        tp2 = self.root / 'sC.jsonl'
+        tp2.write_text(line(type='user', message={'content': 'x ' + EVID}), encoding='utf-8')
+        llm.session_notes(self.engine, self.vault, self.state, [dict(ev, session='sC', transcript_path=str(tp2))])
+        self.assertEqual(sorted(i[:2] for i in self.records() if i[:2] in ('p-', 'l-', 'pc')), ['l-', 'p-', 'p-', 'pc'])
+
     def test_judge_lessons_yes_no_and_failure(self):
         for i, (a, b) in enumerate((('alfa elma', 'masa kalem'), ('bravo armut', 'deniz bulut'), ('charlie kiraz', 'orman yagmur'))):
             self.run_j2(f's{i}', [dict(OUT, situation=f'Durum {i} {a}', approach=b)], 'x ' + EVID)
@@ -54,15 +73,15 @@ class LessonQualityTest(Base):
         self.reply['lesson_reusable'] = {'items': [{'id': by['Durum 0'], 'reusable': 'yes'}, {'id': by['Durum 1'], 'reusable': 'no'},
                                                    {'id': by['Durum 2'], 'reusable': 'unclear'}]}
         out = llm.judge_lessons(self.engine, self.vault, self.state)
-        self.assertEqual((out['assessed'], out['dropped']), (3, 1))
+        self.assertEqual((out['assessed'], out['proposed']), (3, 1))
         rs = self.records()
         self.assertEqual(rs[by['Durum 0']]['assessment_state'], 'assessed')
-        self.assertEqual(rs[by['Durum 1']]['status'], 'dropped_llm')
+        self.assertEqual((rs[by['Durum 1']]['status'], rs[by['Durum 1']]['lesson_proposal']), ('active', 'not_reusable'))  # B1: advice, never a close
         self.assertEqual(rs[by['Durum 2']]['assessment_state'], 'insufficient')
         self.assertEqual(trust.lesson_admission(rs[by['Durum 0']]), 'admit')
         self.assertEqual(trust.lesson_admission(rs[by['Durum 2']]), 'own_project')
         self.assertEqual(llm.judge_lessons(self.engine, self.vault, self.state)['pending'], 0)  # nothing unassessed left
-        self.assertEqual(llm.judge_lessons(self.engine, self.vault, self.state, redo=True, dry_run=True)['pending'], 2)  # dropped one stays out
+        self.assertEqual(llm.judge_lessons(self.engine, self.vault, self.state, redo=True, dry_run=True)['pending'], 3)  # the 'no' lesson is still live
 
     def test_judge_lessons_failure_is_not_assessed_and_device_only_never_leaves(self):
         self.run_j2('sA', [OUT], 'x ' + EVID)
@@ -92,9 +111,9 @@ class LessonQualityTest(Base):
         self.assertEqual(len(ids), 2)
         self.reply['j1'] = {'items': [dict(id=ids['Detect the errors and fix them'], standing_rule='no', durable='no', scope='project', rule_name='x'),
                                       dict(id=ids['Skills will be generic'], standing_rule='yes', durable='yes', scope='user', rule_name='generic skills')]}
-        self.assertEqual(llm.judge_inferred(self.engine, self.vault, self.state), {'assessed': 2, 'dropped': 1, 'pending': 0})
+        self.assertEqual(llm.judge_inferred(self.engine, self.vault, self.state), {'assessed': 2, 'proposed': 1, 'pending': 0})
         rs = self.records()
-        self.assertEqual(rs[ids['Detect the errors and fix them']]['status'], 'dropped_llm')
+        self.assertEqual((rs[ids['Detect the errors and fix them']]['status'], rs[ids['Detect the errors and fix them']]['j1_proposal']), ('active', 'not_standing_rule'))
         self.assertEqual(rs[ids['Skills will be generic']]['status'], 'active')
 
     def test_inferred_evaluator_failure_keeps_record(self):
@@ -107,7 +126,7 @@ class LessonQualityTest(Base):
         ids = self.inferred(['Keep fixing'])
         self.reply['j1'] = {'items': [dict(id=i, standing_rule='no', durable='no', scope='project', rule_name='x') for i in ids.values()]}
         self.assertEqual(llm.judge_quotes(self.engine, self.vault, self.state), 1)
-        self.assertEqual(self.records()[ids['Keep fixing']]['status'], 'dropped_llm')
+        self.assertEqual((self.records()[ids['Keep fixing']]['status'], self.records()[ids['Keep fixing']]['j1_proposal']), ('active', 'not_standing_rule'))
         self.assertIn('task directive', llm.SYSTEM['j2'])
 
 

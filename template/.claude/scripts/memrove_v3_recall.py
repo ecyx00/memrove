@@ -12,9 +12,11 @@ import unicodedata
 from pathlib import Path
 from datetime import datetime, timezone
 
+from memrove_v3_frame import OVERHEAD
+from memrove_v3_kinds import NON_SERVABLE_SQL
 from memrove_v3_trust import corroboration, extraction_confidence, lesson_admission
 
-KINDS = ("lesson", "decision", "rejected", "session")
+KINDS = ("lesson", "decision", "rejected", "session", "inference")
 MAX_ITEMS, MAX_TOKENS, MIN_COVERAGE, MIN_TERMS, MIN_WORDS, HALF_LIFE_DAYS = 3, 300, 0.25, 2, 4, 30.0
 STOP = frozenset("""the and for with that this from have not are was you your but can how what when why who into about there their
 them then than will would should could just like also some any one use used using bir ve ile için icin bu şu su da de mi mı mu mü
@@ -65,19 +67,23 @@ def _fields(r):
     return key, full
 
 
-def _load(store, here=None, stats=None):
+def _load(store, here=None, stats=None, kinds=None, project=None, as_of=None):
     """Eligible rows (kinds, not retired/superseded/expired/private, not project `here`) -> (payload, folded payload).
-    Filtering runs in SQL and only a folded copy is built per row; JSON is parsed later for candidates only."""
-    marks = ",".join("?" * len(KINDS))
+    Filtering runs in SQL and only a folded copy is built per row; JSON is parsed later for candidates only.
+    kinds / project / as_of (an ISO time: records recorded before it, a record with only a valid_from day counts when that day is earlier) narrow the rows; the compact injection uses them."""
+    kinds = tuple(kinds or KINDS)
+    marks = ",".join("?" * len(kinds))
     now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
     q = lambda k: f"coalesce(json_extract(payload,'$.{k}'),'')"
     with store._connect() as db:
         gone = {v for (v,) in db.execute("SELECT DISTINCT j.value FROM records, json_each(payload,'$.supersedes') j")}
         rows = db.execute(
-            f"SELECT id, payload, {q('kind')}, {q('project')}, {q('scope')} FROM records WHERE {q('kind')} IN ({marks}) AND {q('status')} NOT IN ('retired','rejected','dropped_llm','deleted_by_user','source_missing') "
+            f"SELECT id, payload, {q('kind')}, {q('project')}, {q('scope')} FROM records WHERE {q('kind')} IN ({marks}) AND {q('status')} NOT IN ({NON_SERVABLE_SQL}) "
             f"AND ({q('imported_from')} NOT LIKE '%-session' OR json_extract(payload,'$.assessments.j1.answers.durable')='yes') "  # imports wait for J1
             f"AND {q('verdict')}!='reject' AND {q('visibility')}!='private' AND ({q('valid_to')}='' OR {q('valid_to')}>?) "
-            f"AND (? IS NULL OR {q('project')}!=?)", (*KINDS, now, here, here)).fetchall()
+            f"AND (? IS NULL OR {q('project')}!=?) AND (? IS NULL OR {q('project')}=?) "
+            f"AND (? IS NULL OR ({q('recorded_at')}!='' AND {q('recorded_at')}<?) OR ({q('recorded_at')}='' AND {q('valid_from')}!='' AND {q('valid_from')}<substr(?,1,10)))",
+            (*kinds, now, here, here, project, project, as_of, as_of, as_of)).fetchall()
     # Authorization before candidate generation: scope is read from columns, the payload is not parsed.
     from memrove_v3_kinds import client_scopes, effective_scope, in_scope
     client = client_scopes(store.state_dir)
@@ -307,6 +313,20 @@ def _epoch_done(store, session):
         return epoch, {r[0] for r in db.execute("SELECT block_id FROM injected WHERE session=? AND epoch=?", (session, epoch))}
 
 
+def epoch(state, session, bump=False):
+    """The session's recall epoch (0 until a compaction; 0 too when there is no store yet). bump=True starts the next one: a compaction drops
+    what recall injected, so `injected` rows of the old epoch must not block offering those memories again."""
+    store = StateStore(state)
+    if not store.database.is_file():
+        return 0
+    if not bump:
+        return _epoch_done(store, session)[0]
+    _epoch_done(store, session)   # creates the tables
+    with store._connect() as db:
+        db.execute("INSERT INTO inject_epoch VALUES(?,1) ON CONFLICT(session) DO UPDATE SET epoch=epoch+1", (session,))
+        return db.execute("SELECT epoch FROM inject_epoch WHERE session=?", (session,)).fetchone()[0]
+
+
 class StateStore:
     """Just enough store for the hook (state_dir, _connect, read_only); importing the full MemoryStore costs ~25 ms."""
     read_only = False
@@ -356,10 +376,16 @@ def recall(store, prompt, cwd, session, transcript=None):
     else:
         stats["short_prompt"] = 1
     lines, blocks, words = [], [], []
-    room = MAX_TOKENS - tok(ENVELOPE.format("")) - 20  # 20 tokens reserved for the header line
+    room = MAX_TOKENS - tok(ENVELOPE.format("")) - tok("x" * OVERHEAD) - 20  # 20 tokens reserved for the header line; the hook adds the data frame around the card
+    from memrove_v3_infer import arrange, labels
     entries = [("recall:ent:" + h[0], _entity_line(h, 240), h[1]) for h in ents[:MAX_ITEMS]] + \
-              _prefer_threads(store, scored, done, _content_card if hybrid else None)
+              arrange(store.state_dir, _prefer_threads(store, scored, done, _content_card if hybrid else None), lambda e: e[0][7:])   # at most 2 inferences, a matching premise above its inference
+    from memrove_v3_revise import flags
+    tags = labels(store.state_dir, [b[7:] for b, _, _ in entries[:MAX_ITEMS] if b.startswith("recall:") and not b.startswith("recall:ent:")])
+    review = flags(store.state_dir, [b[7:] for b, _, _ in entries[:MAX_ITEMS] if b.startswith("recall:") and not b.startswith("recall:ent:")])   # a card whose basis changed says so
     for block, line, why in entries[:MAX_ITEMS]:
+        line += f" [{review[block[7:]]}]" if block[7:] in review else ""
+        line = f"{tags[block[7:]]}: {line}" if block[7:] in tags else line   # a prefix, so the budget cut never takes the label
         if tok(line) > room:
             line = line[:max(0, room * 4)]
         if not line or tok(line) > room:
@@ -401,7 +427,7 @@ def search(store, query, limit=10):
         r = s["r"]
         out.append({"id": r["id"], "kind": r.get("kind"), "project": r.get("project"), "updated_at": r.get("updated_at"),
                     "origin": "you" if s["user"] else "inferred", "score": round(s["score"], 4), "line": _line(s, 300),
-                    **({"source_msg_id": r["source_msg_id"]} if r.get("source_msg_id") is not None else {})})
+                    **({"source_msg_id": r["source_msg_id"]} if r.get("source_msg_id") is not None else {}), **({"session": r["session"]} if r.get("session") else {})})
     return out
 
 
@@ -426,8 +452,16 @@ def show(store, rid):
         raise ValueError(f"no unique record for {rid!r}")
     r = json.loads(rows[0][0])
     keys = ("id", "kind", "project", "title", "text", "approach", "result", "situation", "why", "measured", "check", "reuse", "evidence", "quote", "verified_by",
-            "origin_type", "session", "updated_at", "valid_from", "created_at", "status", "source_msg_id", "source_quote_span")
+            "origin_type", "session", "updated_at", "valid_from", "created_at", "status", "source_msg_id", "source_quote_span", "content_msg", "first_seen", "bundle", "agent")
     out = {k: r[k] for k in keys if r.get(k) not in (None, "", [], {})}   # source_msg_id: `memrove zoom <id> 1` opens the owner's message
+    from memrove_v3_revise import sha_of
+    out["sha"] = sha_of(r)   # what `memrove infer --from <id>@<sha>` pins: the text the reader saw
+    if r.get("content_msg") not in (None, ""):  # the pointer is checked against its message on every read; a mismatch is shown, not hidden
+        import memrove_v3_evidence as evidence
+        import memrove_v3_topics as topics
+        got = topics.resolve_msgs(store.state_dir, [x for x in (r["content_msg"], r.get("authority_msg")) if x not in (None, "")])
+        m = got.get(r["content_msg"])
+        out["source_check"] = "message not found for content_msg" if m is None else evidence.check_quote(r, m, got.get(r.get("authority_msg"))) or "ok: message found, no span or quote to compare"
     with store._connect() as db:  # links live only on the newer record; derive the old one's state, never store it
         newer = [i for (i,) in db.execute("SELECT id FROM records WHERE id<>? AND EXISTS (SELECT 1 FROM json_each(payload,'$.supersedes') j WHERE j.value=?)", (r["id"], r["id"]))]
     if newer:

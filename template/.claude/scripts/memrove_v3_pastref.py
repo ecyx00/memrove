@@ -1,7 +1,7 @@
 """Owner-prompt classifiers over the chat log (stdlib only).
 
-1. Past-reference trigger: does the prompt point back at earlier work? If so (unless MEMROVE_PASTREF=0) the prompt hook adds one line,
-   no content: search before answering, then open the hits.
+1. Past-reference trigger: does the prompt point back at earlier work? If so the prompt hook adds one line (G-past of memrove_v3_gates,
+   off with MEMROVE_PASTREF=0 or MEMROVE_GATES=0): run `memrove search` before replying. memrove_v3_realuse finds the line by LINE.
 2. Re-brief detector (metric 0): owner prompts that ask for the same thing again in another session (BM25 over the chat log).
 """
 import json
@@ -68,13 +68,7 @@ def line(text):
     if not is_past_reference(text):
         return ""
     terms = " ".join(list(dict.fromkeys(t for t in tokens(text) if len(t) >= 4))[:5])
-    return LINE + (f' terms: {terms}. Check `memrove search "{terms}"`; a hit is a lead, open it before relying on it.' if terms else "")
-
-
-def hint(text, env=None):
-    """`line(text)` unless MEMROVE_PASTREF=0."""
-    env = os.environ if env is None else env
-    return "" if env.get("MEMROVE_PASTREF") == "0" else line(text)
+    return LINE + (f' terms: {terms}. Run `memrove search "{terms}"` before you reply; a hit is a lead, open it before relying on it.' if terms else "")
 
 
 # ---- owner prompts + re-brief detector -----------------------------------------------------------------------------

@@ -50,8 +50,8 @@ class T(unittest.TestCase):
         return ev.evaluate(self.state, 'j1', items, vault=self.vault, **kw)
 
     def quote(self, rid, text, **extra):
-        self.engine.note_create(f'notes/captured/{rid}.md', text, dict(id=rid, kind='preference', project='repo', session='s1', verified_by='user_quote',
-                                status='active', key=cap.key_of(text), polarity='pos', **extra))
+        self.engine.note_create(f'notes/captured/{rid}.md', text, dict(dict(id=rid, kind='preference', project='repo', session='s1', verified_by='user_quote',
+                                status='active', key=cap.key_of(text), polarity='pos'), **extra))
 
     def test_haiku_assessed(self):
         a = self.ev([self.item()])[0]
@@ -106,6 +106,32 @@ class T(unittest.TestCase):
         self.assertEqual(r['status'], 'active')  # evaluator alone never sets status
         os.remove(self.state / 'evaluator.db')
         self.assertEqual(llm.judge_quotes(self.engine, self.vault, self.state), 0)  # already assessed -> skipped
+
+    def _judge_no(self, rid, text, **extra):
+        self.quote(rid, text, **extra)
+        self.reply = lambda items: {'items': [dict(OK, id=i['id'], standing_rule='no', durable='no') for i in items]}
+        self.assertEqual(llm.judge_quotes(self.engine, self.vault, self.state), 1)
+        with self.engine.store._connect() as db:
+            return json.loads(db.execute("SELECT payload FROM records WHERE id=?", (rid,)).fetchone()[0])
+
+    def test_owner_cli_save_never_closed_by_j1(self):
+        r = self._judge_no('c1', '%90 üstü yeter ya zaten sektörün en iyisi kaç yapıyor?', source_system='memrove-cli')
+        self.assertEqual((r['status'], r.get('j1_proposal'), r['assessments']['j1']['answers']['standing_rule']), ('active', 'not_standing_rule', 'no'))
+        r = self._judge_no('c2', 'ertele kral tam oalrak bitirince açarız', source_system='memrove-cli', kind='decision')
+        self.assertEqual((r['kind'], r['status']), ('decision', 'active'))
+
+    def test_owner_cli_lesson_never_closed_by_the_lesson_judge(self):
+        for rid, extra in (('l1', {'source_system': 'memrove-cli'}), ('l2', {})):
+            self.quote(rid, 'retry the batch', kind='lesson', situation='a batch failed', approach='retry it', result='it passed', why='flaky disk', **extra)
+        self.reply = lambda items: {'items': [{'id': i['id'], 'reusable': 'no'} for i in items]}
+        llm.judge_lessons(self.engine, self.vault, self.state)
+        with self.engine.store._connect() as db:
+            got = {i: (json.loads(p).get('status'), json.loads(p).get('lesson_proposal')) for i, p in db.execute("SELECT id, payload FROM records WHERE id IN ('l1','l2')")}
+        self.assertEqual(got, {'l1': ('active', 'not_reusable'), 'l2': ('active', 'not_reusable')})  # B1: no lesson is closed by the model, owner CLI or not
+
+    def test_auto_captured_quote_is_not_closed_either(self):
+        r = self._judge_no('a1', 'Bu arada yeni sürümü kullanalım hemen şimdi.')
+        self.assertEqual((r['status'], r.get('valid_to'), r.get('j1_proposal')), ('active', None, 'not_standing_rule'))
 
     def test_gate_new_and_legacy_fields_identical(self):
         mk = lambda rid, **kw: dict(id=rid, kind='preference', verified_by='user_quote', project='p', quote='Commit mesajları kısa olsun ve net.', **kw)

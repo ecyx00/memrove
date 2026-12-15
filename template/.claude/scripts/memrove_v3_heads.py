@@ -9,8 +9,10 @@ import sqlite3
 from datetime import date, timedelta
 from pathlib import Path
 
+from memrove_v3_kinds import NON_SERVABLE
+
 KINDS = ("decision", "rejected")
-GONE = ("retired", "dropped_llm", "deleted_by_user", "source_missing")
+GONE = NON_SERVABLE
 DAY = re.compile(r"^(\d{4}-\d{2}-\d{2})-?(.*)$")
 CACHE_VERSION = 1  # bump when _writeup output changes
 READ = 16000  # bytes of a write-up read for its front matter, title and verdict section
@@ -196,12 +198,6 @@ def render(state, project, count=12):
     return ["heads (newest entry per topic; older ones are replaced):"] + [line(h) for h in hs[:count]] if hs else []
 
 
-def topics(state, project, n=8):
-    """Existing topic slugs of a project, most recent first (for the remember nudge)."""
-    hs, _ = heads(state, project)
-    return [h["topic"] for h in hs if h["keyed"]][:n]
-
-
 def match(state, query, n=2, hs=None):
     """Heads whose words cover the query terms (>= 2 shared, or all when the query is short): [head]."""
     from memrove_v3_recall import terms
@@ -248,13 +244,9 @@ def start_view(state, cwd, count=VIEW_COUNT, cap=VIEW_BYTES):
         return ""
 
 
-def _terms(text):
-    return {t for t in re.findall(r"[a-z0-9]{3,}", str(text).lower()) if not t.isdigit()}
-
-
 def check(state, path, text=None):
-    """PostToolUse check of a written docs/state write-up: '' or one line. No front matter (or a key missing) -> names the four keys plus up to 3
-    near existing topic slugs of the project; a new topic with a near existing slug -> 'existing topics: ...'. Deterministic, never raises."""
+    """PostToolUse check of a written docs/state write-up: '' or one line. No front matter (or a key missing) -> names the four keys.
+    No "existing topics" flag: it was true 0 of 69 times (hooks doll, 2026-11-23). Deterministic, never raises."""
     try:
         if not enabled():
             return ""
@@ -266,26 +258,7 @@ def check(state, path, text=None):
         if text is None:
             with path.open(encoding="utf-8", errors="replace") as f:
                 text = f.read(READ)
-        base = next(p for p in path.parents if p.name == "state" and p.parent.name == "docs")
-        project = base.parent.parent.name
         fm = docs.front_matter(text)
-        mine = _writeup(path, project, base)
-        items = [e for e in _records(state) if e["project"] == project] if state and (Path(state) / "memory.sqlite3").exists() else []
-        items += [e for e in (_writeup(p, project, base) for p in sorted(base.rglob("*.md")) if p != path) if e]
-        known = []
-        for e in sorted(items, key=lambda e: (e["day"], e["ts"]), reverse=True):  # explicit keys only, newest first
-            if e["keyed"] and e["topic"] not in known:
-                known.append(e["topic"])
-        name = _terms(path.stem.replace("-", " ") + " " + (fm.get("topic") or "").replace("-", " "))
-        query = name | _terms(mine["decision"] if mine else "")
-        # near = shares a word with this file's own name, or two words with its decision: one common decision word ("model") is not a topic match
-        scored = sorted(((-len(query & _terms(t.replace("-", " "))), t) for t in known if t != slug(fm.get("topic"))
-                         if name & _terms(t.replace("-", " ")) or len(query & _terms(t.replace("-", " "))) >= 2), key=lambda s: s[0])
-        near = [t for n, t in scored if n < 0][:3]
-        if not {"topic", "status", "decision", "next"} <= set(fm):
-            return "write-up needs " + FM_LINE + (f"; existing topics: {', '.join(near)}" if near else "")
-        if slug(fm["topic"]) not in known and near:
-            return f"existing topics: {', '.join(near)} (reuse one if this continues it)"
-        return ""
+        return "" if {"topic", "status", "decision", "next"} <= set(fm) else "write-up needs " + FM_LINE
     except Exception:
         return ""

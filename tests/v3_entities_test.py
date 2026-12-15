@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'template/.claude/scripts'))
@@ -35,6 +36,9 @@ class Base(unittest.TestCase):
         self.reply = {}
         llm.RUNNER = self.runner
         self.addCleanup(setattr, llm, 'RUNNER', llm._claude)
+        env = mock.patch.dict(os.environ)   # restored after the test: a bare pop leaked into later modules (v3_capture drafted real cards)
+        env.start()
+        self.addCleanup(env.stop)
         for k in ('MEMROVE_NO_LLM', 'MEMROVE_INVOKED_BY'):
             os.environ.pop(k, None)
         ent._CACHE.clear()

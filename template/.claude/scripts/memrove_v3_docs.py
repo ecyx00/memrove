@@ -134,7 +134,7 @@ def _parse(repo, p, project, mtime, size):
         tf[w] += 3
     data = {"areas": areas[:8], "wiki": sorted(set(w.strip() for w in WIKI.findall(text)))[:8],
             "tf": dict(tf.most_common(80)),
-            "sha": hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:16], "fm": front_matter(text)}
+            "sha": hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:16], "fm": front_matter(text), "repo": str(repo)}
     return (f"doc:{project}/{rel}", project, rel, mtime, size, classify(rel, text), _title(rel, text),
             _summary(text), _day(rel, text), json.dumps(data, sort_keys=True))
 
@@ -237,11 +237,18 @@ def scan(store, repo, extra=None, budget_s=0.5):
         return res
     import memrove_v3_links as links
     extra = list(extra or []) + [p for p in os.environ.get(EXTRA_ENV, "").split(os.pathsep) if p]
-    project = repo.name
     deadline = time.monotonic() + budget_s
     lk = links.Links(store)
     with store._connect() as db:
         db.execute(SCHEMA)
+        # Project = the directory name, so ids stay stable. Two repos with one name must not share it: the first repo that owns the name
+        # (data.repo; rows from before that key are adopted by the repo scanning them) keeps it, a later one gets a path hash.
+        project = repo.name
+        owner = db.execute("SELECT json_extract(data,'$.repo') FROM docs WHERE project=? AND json_extract(data,'$.repo') IS NOT NULL LIMIT 1",
+                           (project,)).fetchone()
+        if owner and owner[0] != str(repo):
+            project = f"{repo.name}-{hashlib.sha1(str(repo).encode()).hexdigest()[:8]}"
+        db.execute("UPDATE docs SET data=json_set(data,'$.repo',?) WHERE project=? AND json_extract(data,'$.repo') IS NULL", (str(repo), project))
         have = {r[0]: (r[1], r[2]) for r in db.execute("SELECT id,mtime,size FROM docs WHERE project=?", (project,))}
         live, changed = set(), 0
         for p in _files(repo, extra):
@@ -263,8 +270,9 @@ def scan(store, repo, extra=None, budget_s=0.5):
         for id_ in gone:
             db.execute("DELETE FROM docs WHERE id=?", (id_,))
         if changed or gone:  # neighbours depend on the whole corpus: rebuild this project's edges
-            db.execute("DELETE FROM links WHERE src LIKE ? AND rel IN (%s)" % ",".join("?" * len(OWN_RELS)),
-                       (f"doc:{project}/%", *OWN_RELS))
+            prefix = f"doc:{project}/"   # substr, not LIKE: `_` and `%` in a directory name are not wildcards
+            db.execute("DELETE FROM links WHERE substr(src,1,?)=? AND rel IN (%s)" % ",".join("?" * len(OWN_RELS)),
+                       (len(prefix), prefix, *OWN_RELS))
             rows = db.execute("SELECT * FROM docs WHERE project=? ORDER BY id", (project,)).fetchall()
             derive_edges(repo, project, rows, lambda s, d, r, w: lk.add(s, d, r, w, db=db))
         res.update(docs=len(live), changed=changed, removed=len(gone))

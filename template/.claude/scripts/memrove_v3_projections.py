@@ -1,7 +1,7 @@
 """Projections of store records into Markdown notes, graph views and verdict ingestion."""
 import hashlib
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 import re
 import sqlite3
@@ -477,26 +477,41 @@ def _kind_changed(record, new, by):
         pass
 
 
-def update_record(engine, node, changes, db=None):
-    """In-place payload update (revision+1, event logged). -> True when something changed.
+def update_record(engine, node, changes, db=None, expect=None):
+    """In-place payload update (revision+1, event logged). -> True when something changed. expect {field: value} (revision, status, valid_to as read): compare-and-set, False and no write when the stored record differs.
     Memrove-owned notes are projections: the store change is re-written through project_record. Tombstones are never updated."""
+    changes = {k: v for k, v in changes.items() if k != 'first_seen'}  # write once: no update moves it
+
     def apply(db):
+        if not db.in_transaction:
+            db.execute('BEGIN IMMEDIATE')  # the read below must sit inside the write lock, or a concurrent writer's fields and revision are overwritten
         row = db.execute('SELECT payload FROM records WHERE id=?', (node,)).fetchone()
         if not row:
             return False
         record = json.loads(row[0])
         if record.get('status') == 'deleted_by_user' or all(record.get(k) == v for k, v in changes.items()):
             return False
+        if expect and any(record.get(k) != v for k, v in expect.items()):
+            return False  # compare-and-set: the record is not as the caller read it (closed, retired, rewritten); the write would act on a stale decision
         was = record.get('kind')
-        record.update(changes)
+        closing = changes.get('valid_to')
+        record.update({k: v for k, v in changes.items() if not (closing and k == 'valid_to')})
         if 'kind' in changes and was != changes['kind']:
             _kind_changed(record, changes['kind'], 'edit')
+        if closing:  # a close goes through the one close function (stamps, revision, event, edges and their cause)
+            _graph.close_record(db, node, record, closing, 'update', prepare=lambda r: engine.store._validate(project_record(engine, r)))
+            return True
         record['revision'] += 1
         record = project_record(engine, record)
         record = engine.store._validate(record)
         payload = json.dumps(record, sort_keys=True, ensure_ascii=False, separators=(',', ':'))
         db.execute('UPDATE records SET payload=? WHERE id=?', (payload, node))
         db.execute("INSERT INTO events(event_type,record_id,revision,record) VALUES ('update',?,?,?)", (node, record['revision'], payload))
+        if not _graph.servable(record):  # a status-only retire, drop or reject ends its edges now, logged with its cause (close_dead_edges would at the next sync, dated that day)
+            _graph.close_edges(db, node, record.get('valid_to') or datetime.now(timezone.utc).date().isoformat(), _graph.cause_of(record))
+        else:  # a changed premise text or a new reassess tag raises review rows for what rests on this record (in a savepoint: never blocks the write)
+            import memrove_v3_revise as revise
+            revise.on_update(db, node, changes)
         return True
     if db is not None:
         return apply(db)

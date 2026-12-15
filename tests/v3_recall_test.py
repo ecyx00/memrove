@@ -239,7 +239,8 @@ class HookTest(Base):
         (self.state / 'memory.sqlite3').write_bytes(b'not a database')
         with patch.object(recall, 'recall', side_effect=RuntimeError('boom')):
             self.assertEqual(hook.recall_hook(self.state, {'prompt': PROMPT, 'cwd': str(self.repo)}), '{}')
-        self.assertEqual(json.loads((self.state / 'hook-error.json').read_text())['event'], 'UserPromptSubmit')
+        self.assertEqual(json.loads((self.state / 'hook-read-error.json').read_text())['event'], 'UserPromptSubmit')   # read side: no effect on the worker cadence
+        self.assertFalse((self.state / 'hook-error.json').exists())
 
     def test_hook_with_large_store(self):
         """Functional only: a 300-record store still yields a recall envelope. Timing lives in v3_recall_benchmark.py."""

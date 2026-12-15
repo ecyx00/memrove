@@ -59,15 +59,23 @@ def shortlist(state, brief, n=None):
     db = sqlite3.connect(f"file:{Path(state) / 'ideacards.sqlite3'}?mode=ro", uri=True, timeout=2)
     chat = sqlite3.connect(f"file:{cs.chatlog.root(state) / 'search.db'}?mode=ro", uri=True, timeout=2)
     try:
-        card = {str(i): c for i, c in db.execute("SELECT id, card FROM cards WHERE card!='none'")}
+        fresh = " AND stale IS NOT 1" if "stale" in {r[1] for r in db.execute("PRAGMA table_info(cards)")} else ""  # a store from before memrove_v3_stale has no column yet
+        card = {str(i): c for i, c in db.execute("SELECT id, card FROM cards WHERE card!='none'" + fresh)}
         days = dict(chat.execute("SELECT id, substr(date,1,10) FROM m WHERE kind='user'"))
-        text = {r[0]: r[1] for r in chat.execute(f"SELECT id, text FROM m WHERE id IN ({','.join('?' * len(top))})", [int(i) for i in top if not i.startswith("rec:")] or [0])}
+        own = [int(i) for i in top if not i.startswith(("rec:", "x-"))] or [0]
+        text = {r[0]: r[1] for r in chat.execute(f"SELECT id, text FROM m WHERE id IN ({','.join('?' * len(own))})", own)}
     finally:
         db.close()
         chat.close()
+    import memrove_v3_imports as imports   # imported chats ("x-<hash>"): the reader skips hard-forgotten ones
+    imported = {r[0]: r for r in imports.rows(state, [i for i in top if i.startswith(imports.OPEN)], kind="user", busy=1)}
     lines, items = [], {}
     for i in top:
-        if i.startswith("rec:"):
+        if i.startswith(imports.OPEN):
+            if i in imported:
+                lines.append(f"m{i}|{imported[i][1][:10]}|{' '.join(imported[i][3].split())[:300]}")
+                items[f"m{i}"] = (imported[i][1][:10], "message", None)
+        elif i.startswith("rec:"):
             r, day = live[i]
             rec = " ".join(str(r.get(k) or "") for k in ("title", "text", "approach"))[:220]
             lines.append(f"{i}|{day}|{r['kind']}|{rec}")
@@ -90,7 +98,7 @@ def select(state, brief, project=None, n=None):
     text, cost, err = _claude_file(llm, INSTRUCTIONS, "CANDIDATES\n" + cands + "\n\nTASK BRIEF:\n" + " ".join(brief.split())[:6000], usage)
     if err:
         return {"error": err}
-    ids = [i for i in re.findall(r"m\d+|rec:[\w-]+", text or "") if i in items]
+    ids = [i for i in re.findall(r"mx-\w+|m\d+|rec:[\w-]+", text or "") if i in items]
     picks = list(dict.fromkeys(ids))[:6]
     return {"picks": picks, "ms": int((time.monotonic() - t) * 1000), "usage": usage, "cost": cost}
 

@@ -23,6 +23,7 @@ from pathlib import Path
 
 import memrove_v3_chatlog as chatlog
 import memrove_v3_chatsearch as chatsearch
+from memrove_v3_queue import refusal as refused_err  # one refusal rule for J2, subcard and the tree
 from memrove_v3_chatlog import root, write_json, _load_json
 
 NODE = 512               # the spec's line size: parents that fit are joined without a model
@@ -513,11 +514,6 @@ def _live_claims(state, now=None):
     return out
 
 
-def refused_err(err):
-    low = (err or "").lower()
-    return "can't help with this" in low or "usage policy" in low or "/aup" in low
-
-
 def _error_is_refusal(pending, waiting, tasks):
     """A failed call whose error text says nothing (the in-process transport never sees Haiku's wording). The same node set failing twice in a row is
     taken as a refusal -> True (halve it, or mark the lone node). The first failure puts the identical set back at the end of the waiting queue, so
@@ -814,10 +810,8 @@ def map_lines(state, mem):
     """The view's lines, a settled branch's as one short line. state/reflect-settled.json (written by `Core.reflect(kind="settle")`, memrove_v3_reflect.settle)
     lists the 128-message blocks that are old and hold no open record; a view node lying wholly inside them keeps its id, the first characters of its
     own text and a zoom hint. Only this rendering changes: the node text, the log and the messages are untouched, `memrove zoom id n` opens them."""
-    try:
-        blocks = set(_load_json(Path(state) / "reflect-settled.json", {}).get("blocks", []))
-    except (OSError, ValueError, AttributeError):
-        blocks = set()
+    import memrove_v3_reflect as reflect
+    blocks = reflect.settled_blocks(state) or set()   # a snapshot that a later open record outdates is ignored: the full map, never a stub over an open record
     out = []
     for l, i in mem.view.parts:
         line = mem.tree.line(l, i)
@@ -826,6 +820,45 @@ def map_lines(state, mem):
             line = f"{head}|{body[:SETTLED_STUB]}… (settled: zoom {i << l} {1 << l})"
         out.append(line)
     return out
+
+
+def scrub(state, ids):
+    """Hard forget (chatlog.hide): the tree must not keep a forgotten message's text. Its leaf is overwritten with "<kind>: (forgotten)"; every node above it
+    (a summary of a range that holds it) is deleted from tree/, and the compactor rebuilds it from its children on its next run (Tree.__init__ re-queues a
+    merge whose children exist). Batch claims (copies of node text) and the retry drafts of the nodes are dropped too. Idempotent. -> nodes changed"""
+    ids, d = {int(i) for i in ids}, root(state) / "tree"
+    covers = lambda l, i: any(i << l <= m < (i + 1) << l for m in ids)
+    n = 0
+    with chatlog.lock(state, wait=True):
+        for f in sorted(d.glob("*.jsonl")) if ids and d.is_dir() else ():
+            out, changed = [], False
+            for raw in f.read_text(encoding="utf-8", errors="replace").split("\n"):
+                try:
+                    r = json.loads(raw)
+                except ValueError:
+                    r = None   # a blank or torn line stays as it is
+                if isinstance(r, dict) and "l" in r and covers(r["l"], r["i"]):
+                    changed, n = True, n + 1
+                    if r["l"] == 0:
+                        r["text"] = r["text"].split(": ", 1)[0] + ": (forgotten)"
+                        r["size"] = blen(r["text"])
+                        out.append(json.dumps(r, ensure_ascii=False))
+                else:
+                    out.append(raw)
+            if changed:
+                tmp = f.with_name(f.name + ".tmp")
+                tmp.write_text("\n".join(out), encoding="utf-8")
+                os.replace(tmp, f)
+        if ids:
+            for c in _claims_dir(state).glob("*.json"):
+                c.unlink(missing_ok=True)
+            pend = _load_json(root(state) / "pending.json", {})
+            drop = [k for k in pend if re.fullmatch(r"\d+,\d+", k) and covers(*map(int, k.split(",")))]
+            for k in drop:
+                del pend[k]
+            if drop:
+                write_json(root(state) / "pending.json", pend)
+    return n
 
 
 def wake(state, part=1):
@@ -870,19 +903,25 @@ def zoom(state, i, n, page=1):
     if isinstance(i, str) and i.startswith("x-"):   # a stable-id import: one message, never in the map
         import memrove_v3_imports as imports
         r = imports.get(state, i)
-        if r is None or n != 1:
-            raise ValueError(f"import {i} not found" if r is None else "an import is one message: n = 1")
-        return _page(r, i, page)
+        if r is None:
+            raise ValueError(f"import {i} not found")
+        return _page(r, i, page)   # an import is one message: any n opens it whole
     mem = _mem(state)
-    if n < 1 or n & (n - 1) or i % n or i < 0 or i + n > mem.T:
-        raise ValueError(f"no line {i}+{n}: n is a power of 2, id a multiple of n, and the line ends by message {mem.T - 1}")
+    if i < 0 or i >= mem.T:
+        raise ValueError(f"no message {i}: the log ends by message {mem.T - 1}")
+    want = (i, n)
+    n = 1 << max(0, int(n) - 1).bit_length() if n > 1 else 1   # snap: n up to a power of 2, i down to a multiple of n, shrunk until the line fits the log
+    while n > 1 and (i - i % n) + n > mem.T:
+        n //= 2
+    i -= i % n
+    note = f"(zoom {want[0]} {want[1]} opened as line {i}+{n}, which holds message {want[0]})\n" if (i, n) != want else ""
     if n == 1:
         r = chatlog.get(state, i)
         if r is None:
             raise ValueError(f"message {i} not found")
-        return _page(r, i, page)
+        return note + _page(r, i, page)
     l = n.bit_length() - 1
-    return "\n".join(mem.tree.line(l - 1, (i >> (l - 1)) + k) for k in (0, 1))
+    return note + "\n".join(mem.tree.line(l - 1, (i >> (l - 1)) + k) for k in (0, 1))
 
 
 def date_of(state, i):
@@ -899,12 +938,10 @@ def date_of(state, i):
 
 
 INSTRUCTION = """Memrove chat memory (usage note):
-- search: `memrove search "<words>"` finds messages and records; `memrove show <id>` opens one
-- wake: `memrove wake [n]` prints the map, lines `id+n|summary`
-- zoom: `memrove zoom <id> <n>` opens a line into its messages
-- verify drift-prone facts before use; a hit is a lead, not evidence
-- the owner's words beat an agent's; newer beats older
-- REPLACED is history; a newer record or the code beats it; name the conflict"""
+- search before asking the owner or deciding, or when the owner points at the past ("daha önce"): `memrove search "<words>"`, the owner's own words first, then English; rephrase `unmatched:` words
+- open: `memrove show <id>`, `memrove zoom <id> <n>`, `why <id>`, `topic tN`
+- a hit is a lead, not evidence; verify drift-prone facts; owner's words beat an agent's; newer beats older
+- REPLACED is history; name the conflict"""
 
 
 def instruction(state):
@@ -920,6 +957,12 @@ def spawn(state, vault):
     """Detached, niced worker for the hook: ingest + compact under the chat lock. Only where a chat memory already exists (opt-in by state/chatlog/)."""
     import subprocess
     import sys
+    try:   # the first-install history import (no model) runs here, inside the worker's drain: its marker has one writer. An error is logged and never blocks the spawn below
+        import memrove_v3_history as history
+        history.run(vault, state)
+    except Exception as exc:
+        import memrove_v3_queue as queue
+        queue.record_error(state, "history", exc)
     if not root(state).is_dir():
         return None
     cmd = ["nice", "-n", "19", sys.executable, str(Path(__file__).resolve()), "--vault", str(vault), "--state", str(state), "run"]

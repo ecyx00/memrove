@@ -4,11 +4,13 @@ API for topic pages: fetch(vault, kind, ident, slug) -> meta (sha); source_evide
 check_src(body, slug, vault) -> errors. No import of memrove_v3_wiki, so memrove_v3_wiki may import this module."""
 from datetime import date
 from html.parser import HTMLParser
+import functools
 import json
 import os
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
@@ -48,19 +50,92 @@ def _finish(dest, meta):
         if p.is_symlink():
             p.unlink()
     meta["fetched"] = date.today().isoformat()
-    meta["files"] = sum(1 for p in Path(dest).rglob("*") if p.is_file())
-    meta["bytes"] = sum(p.stat().st_size for p in Path(dest).rglob("*") if p.is_file())
+    own = [p for p in Path(dest).rglob("*") if p.is_file() and p.name != CLAIM]   # a text card's .claim is still there: it goes after SNAPSHOT.json
+    meta["files"] = len(own)
+    meta["bytes"] = sum(p.stat().st_size for p in own)
     (Path(dest) / SNAP_META).write_text(json.dumps(meta, indent=1) + "\n", encoding="utf-8")
     return meta
 
 
 # ---- fetch (deterministic, no LLM, nothing in the snapshot is run) -------------------------------------------------------
 
+CLAIM = ".claim"
+_HELD = {}   # dest -> the open .claim file whose flock this process holds
+
+
+def hold_claim(dest, card_id):
+    """A text card of grab marks `dest` as being written: the .claim file names the card and this process holds its flock until release_claim. The OS drops
+    the lock when the process dies, so a live writer (even a stopped or slow one) is never taken over and a dead one never blocks. Raises OSError when locked."""
+    import fcntl
+    f = open(Path(dest) / CLAIM, "a", encoding="utf-8")   # not "w": a holder's card id is never truncated before the lock is ours
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)   # BlockingIOError when a live process holds it
+        f.truncate(0)
+        f.write(card_id)
+        f.flush()
+    except BaseException:
+        f.close()
+        raise
+    _HELD[str(dest)] = f
+
+
+def release_claim(dest):
+    """Drop this process's lock on `dest`'s claim (the file stays or goes as the caller decides)."""
+    f = _HELD.pop(str(dest), None)
+    if f:
+        f.close()
+
+
+def claimed(dest):
+    """True while a live process of grab holds `dest`'s .claim (grab._snapshot_slug). A claim nobody holds, whatever its age, counts as free."""
+    import fcntl
+    try:
+        with open(Path(dest) / CLAIM, encoding="utf-8") as f:
+            try:
+                fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+    except FileNotFoundError:
+        pass
+    return False
+
+
+def _staged(fetch_one):
+    """fetch_one(ident, dir, ...) builds the snapshot in a temp dir next to `dest`; only a finished one is moved to `dest`, a failure removes
+    the temp dir, so an outage never leaves a dir that blocks the retry. SNAPSHOT.json is written last: a `dest` without it is a leftover of
+    an older half-written fetch and is replaced; one with it is a real snapshot and is refused."""
+    @functools.wraps(fetch_one)
+    def wrapper(ident, dest, *args, **kwargs):
+        dest = Path(dest)
+        if (dest / SNAP_META).is_file():
+            raise ValueError(f"snapshot dir not empty: {dest}")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = Path(tempfile.mkdtemp(prefix=f".{dest.name}-", dir=dest.parent))
+        try:
+            meta = fetch_one(ident, tmp, *args, **kwargs)
+            import memrove_v3_chatlog as chatlog
+            # check and replace are one step (a lock beside snap/): a fetch of the same slug that finishes in between is never deleted or collided with
+            with chatlog.lock(None, wait=True, path=dest.parent.with_name("snap.lock")) as held:
+                if not held:
+                    raise OSError("could not lock " + str(dest.parent))
+                if (dest / SNAP_META).is_file():   # another fetch of this slug finished first: its snapshot is the one, ours is dropped
+                    shutil.rmtree(tmp, ignore_errors=True)
+                    return json.loads((dest / SNAP_META).read_text(encoding="utf-8"))
+                if claimed(dest):   # a text card of grab is writing here (grab._snapshot_slug's mark): never replace it
+                    raise ValueError(f"snapshot dir is claimed by another card: {dest}")
+                if dest.exists():
+                    shutil.rmtree(dest)
+                os.replace(tmp, dest)
+        except BaseException:
+            shutil.rmtree(tmp, ignore_errors=True)   # a temp dir only; the error itself propagates
+            raise
+        return meta
+    return wrapper
+
+
+@_staged
 def fetch_repo(url, dest):
     dest = Path(dest)
-    if dest.exists() and any(dest.iterdir()):
-        raise ValueError(f"snapshot dir not empty: {dest}")
-    dest.parent.mkdir(parents=True, exist_ok=True)
     rc, out = _run(["git", "clone", "--depth", "1", "--no-tags", "--quiet", url, str(dest)], cwd=str(dest.parent))
     if rc:
         raise ValueError(f"git clone failed: {out.strip()[:200]}")
@@ -115,11 +190,9 @@ def html_to_text(html):
     return "\n".join(l for l in lines if l) + "\n"
 
 
+@_staged
 def fetch_paper(arxiv_id, dest, get=_get):
     dest = Path(dest)
-    dest.mkdir(parents=True, exist_ok=True)
-    if any(dest.iterdir()):
-        raise ValueError(f"snapshot dir not empty: {dest}")
     meta = {"kind": "paper", "arxiv": arxiv_id, "url": f"https://arxiv.org/abs/{arxiv_id}"}
     atom = get(f"https://export.arxiv.org/api/query?id_list={arxiv_id}")
     (dest / "abstract.xml").write_text(atom, encoding="utf-8")
@@ -144,11 +217,9 @@ SMALL_MODEL_FILES = ("config.json", "tokenizer_config.json", "special_tokens_map
                      "config_sentence_transformers.json", "generation_config.json", "preprocessor_config.json")
 
 
+@_staged
 def fetch_model(repo_id, dest, get=_get):
     dest = Path(dest)
-    dest.mkdir(parents=True, exist_ok=True)
-    if any(dest.iterdir()):
-        raise ValueError(f"snapshot dir not empty: {dest}")
     info = json.loads(get(f"https://huggingface.co/api/models/{repo_id}?blobs=true"))
     sha = info.get("sha") or ""
     files = {s["rfilename"]: s.get("size") or 0 for s in info.get("siblings", [])}

@@ -39,7 +39,7 @@ def read(path):
             d = json.loads(z.read(meta))
             folder = meta.rsplit("/", 1)[0] + "/"
             t0 = datetime.fromisoformat(d["metadata"]["createTime"].replace("Z", "+00:00"))
-            title = d.get("title") or "unknown"
+            title = " ".join(str(d.get("title") or "").split()) or "unknown"   # Takeout titles may carry HTML line breaks and indent
             for n in (x for x in names if x.startswith(folder) and x.endswith(".html")):
                 rel = n[len(folder):]
                 if rel.startswith("Notes/"):

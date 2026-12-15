@@ -81,10 +81,10 @@ class DeliveryP1Test(unittest.TestCase):
         self.assertLessEqual(len(jit.RULE.encode()), 500)
         self.assertLessEqual(len(jit.SUBAGENT_RULE.encode()), 500)
         note = ct.instruction(self.state)
-        for must in ("memrove search", "memrove wake", "memrove zoom", "verify drift-prone facts", "beat an agent's", "newer beats older"):
+        for must in ("memrove search", "memrove zoom", "verify drift-prone facts", "beat an agent's", "newer beats older"):
             self.assertIn(must, note)
 
-    def test_hook_logs_sizes_and_a_cueless_prompt_is_silent(self):
+    def test_hook_logs_sizes_and_a_cue_prompt_adds_one_line_once(self):
         env = isolated_env(self.root / "home")
         state = self.root / "state"
         base = [sys.executable, str(HOOK), "--vault", str(self.vault), "--state", str(state), "--harness", "claude", "--global"]
@@ -96,7 +96,8 @@ class DeliveryP1Test(unittest.TestCase):
         rows = [json.loads(ln) for ln in (state / "hook-size.jsonl").read_text().splitlines()]
         prompts = [r["bytes"] for r in rows if r["event"] == "UserPromptSubmit"]
         self.assertEqual([r["event"] for r in rows], ["SessionStart", "UserPromptSubmit", "UserPromptSubmit", "UserPromptSubmit"])
-        self.assertEqual((prompts[0], prompts[1] > 0, prompts[2]), (0, True, 0))   # no cue: 0 bytes; cue: one line; same session again: 0 bytes
+        self.assertEqual((prompts[0], prompts[2]), (0, 0))   # no cue: nothing; the same cue again: the seen-list sends the line once
+        self.assertGreater(prompts[1], 0)   # G-past: a past-reference prompt gets the one line
         self.assertEqual(set(rows[0]), {"ts", "event", "source", "bytes", "slots"})
         self.assertEqual(sizelog.stats(state)["UserPromptSubmit/-"]["n"], 3)
 

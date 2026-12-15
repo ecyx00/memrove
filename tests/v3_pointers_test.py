@@ -55,20 +55,5 @@ class Pointers(unittest.TestCase):
         self.assertEqual([r.name for r in ds.repos()], ["real"])
 
 
-class PastrefPointersGate(unittest.TestCase):
-    """pastref_line adds doc pointers only with MEMROVE_PASTREF_POINTERS=1 (they cost 2.3 s against the 2 s hook timeout)."""
-    def test_pointers_only_with_env(self):
-        import memrove_v3_hook as hook
-        import memrove_v3_pastref as pr
-        from unittest.mock import patch
-        payload = {"prompt": "geçen sefer ne demiştik?", "session_id": "s1"}
-        with patch.dict("os.environ", {"MEMROVE_PASTREF": "1"}), patch.object(hook, "doc_pointers", return_value="\nPOINTERS"):
-            os.environ.pop("MEMROVE_PASTREF_POINTERS", None)
-            plain = hook.pastref_line(payload)
-            self.assertTrue(plain.startswith(pr.LINE))
-            os.environ["MEMROVE_PASTREF_POINTERS"] = "1"
-            self.assertEqual(hook.pastref_line(payload), plain + "\nPOINTERS")
-
-
 if __name__ == "__main__":
     unittest.main()

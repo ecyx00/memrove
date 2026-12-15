@@ -90,7 +90,8 @@ class JobsTest(Base):
         self.assertEqual(llm.judge_quotes(self.engine, self.vault, self.state), 3)
         self.assertEqual(len(self.calls), 1)
         rs = self.records()
-        self.assertEqual(rs['q2']['status'], 'dropped_llm')
+        self.assertEqual((rs['q2']['status'], rs['q2']['j1_proposal']), ('active', 'not_standing_rule'))  # J1 never closes a record (B1): the verdict is advice
+        self.assertNotIn('j1_proposal', rs['q3'])
         self.assertEqual(rs['q3']['assessments']['j1']['answers']['durable'], 'yes')
         self.assertEqual(rs['q3']['rule'], 'short commits')
         self.assertEqual(llm.judge_quotes(self.engine, self.vault, self.state), 0)  # judged once
@@ -105,6 +106,24 @@ class JobsTest(Base):
         inf = [r for r in self.records().values() if r.get('verified_by') == 'llm']
         self.assertEqual(len(inf), 2)
         self.assertTrue(all(r['origin'] == 'llm' for r in inf))
+    def test_j2_recurrence_revives_only_a_retired_inference(self):
+        from memrove_v3_projections import update_record
+        self.reply['j2'] = {'did': [], 'decisions': ['Use SQLite for local state'], 'rejected': [], 'open': []}
+
+        def ev(s):   # one transcript per session: the same transcript is windowed once
+            tp = self.root / f'{s}.jsonl'
+            tp.write_text(line(type='user', message={'content': 'Postgres yerine SQLite ile devam edelim bu projede.'}), encoding='utf-8')
+            return {'event': 'SessionEnd', 'session': s, 'transcript_path': str(tp), 'project': 'repo', 'at': 1}
+        llm.session_notes(self.engine, self.vault, self.state, [ev('sA')])
+        rid = next(r for r, v in self.records().items() if v.get('verified_by') == 'llm')
+        for status, back in (('retired', 'active'), ('dropped_llm', 'dropped_llm'), ('rejected', 'rejected')):   # decay's retire restarts; a verdict stays
+            with self.subTest(status):
+                update_record(self.engine, rid, {'status': status, 'weight': 0.0})
+                llm.session_notes(self.engine, self.vault, self.state, [ev('s' + status)])
+                r = self.records()[rid]
+                self.assertEqual((r['status'], r['weight'], 's' + status in r['seen_sessions']), (back, 1.0, True))
+                update_record(self.engine, rid, {'status': 'active'})
+
     def test_j2_matching_user_quote_is_corroborated_not_duplicated(self):
         self.quote('q1', 'decision', 'Use SQLite for local state')
         tp = self.root / 't.jsonl'
@@ -228,6 +247,20 @@ class LongSessionTest(Base):
         self.reply['j2'] = dict(self.reply['j2'], decisions=['Use SQLite for local state', 'Index every foreign key column'])
         llm.backfill(self.engine, self.vault, self.state, d, rescan='all')
         self.assertEqual(len(self.records()), before + 1)  # only the genuinely new decision
+
+
+class ClaudeBinaryTest(unittest.TestCase):
+    def test_claude_is_found_in_local_bin_when_path_lacks_it(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as home:
+            bin_ = Path(home) / '.local/bin'
+            bin_.mkdir(parents=True)
+            fake = bin_ / 'claude'
+            fake.write_text('#!/bin/sh\ncat >/dev/null\necho \'{"is_error":false,"result":"{\\"duplicates\\":[],\\"stale\\":[]}","total_cost_usd":0.009}\'\n')
+            fake.chmod(0o755)
+            with mock.patch.dict(os.environ, {'HOME': home, 'PATH': '/usr/bin:/bin'}):
+                text, cost, err = llm._claude('s', 'p')
+        self.assertEqual((text, err), ('{"duplicates":[],"stale":[]}', None))
 
 
 if __name__ == '__main__':

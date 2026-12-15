@@ -51,10 +51,27 @@ class InstallOptionsTest(unittest.TestCase):
         self.assertIn(str(fake), (self.vault / ".claude/settings.local.json").read_text())
 
     def test_readme_names_only_real_commands(self):
-        sys.path.insert(0, str(ROOT / "scripts"))
-        import re, memrove_v3
+        import importlib.util, re
+        spec = importlib.util.spec_from_file_location("memrove_cli_readme", ROOT / "scripts/memrove_v3.py")   # by path: template/.claude/scripts has its own memrove_v3, and the module cache keeps whichever loaded first
+        cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli)
         for name in re.findall(r"`memrove(?:\.py)? (\w[\w-]*)", (ROOT / "README.md").read_text()):
-            self.assertIn(name, memrove_v3.COMMANDS, name)
+            self.assertIn(name, cli.COMMANDS, name)
+
+
+class WrapperTest(unittest.TestCase):
+    def test_the_wrapper_runs_the_cli_installed_in_the_vault_not_the_repo(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("install_v3_w", INSTALL)
+        inst = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(inst)
+        with tempfile.TemporaryDirectory() as t:
+            vault = Path(t) / "v"
+            vault.mkdir()
+            path = inst.install_wrapper(vault, Path(t) / "s", bin_dir=Path(t) / "bin")
+            text = Path(path).read_text()
+            self.assertIn(str(vault.resolve() / ".claude/scripts/memrove_v3_cli.py"), text)
+            self.assertNotIn(str(ROOT / "scripts"), text)
 
 
 if __name__ == "__main__":

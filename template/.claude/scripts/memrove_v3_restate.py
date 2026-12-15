@@ -203,7 +203,7 @@ def backfill(engine, vault, state, apply_changes, log_path, limit=400, redo=Fals
         return out
     finally:
         ev.BUDGET = None
-        lock.unlink(missing_ok=True)
+        lock.release()
 
 
 def adopt(engine, state, copy_state, log_path, redo=False):
@@ -236,7 +236,7 @@ def adopt(engine, state, copy_state, log_path, redo=False):
                     f.write(json.dumps({"id": c["id"], "revision_before": live.get("revision")}) + "\n")
         return done
     finally:
-        lock.unlink(missing_ok=True)
+        lock.release()
 
 
 def undo(engine, log_path):

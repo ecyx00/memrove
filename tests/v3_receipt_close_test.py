@@ -6,6 +6,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+from frame_util import unframe
 import tempfile
 import unittest
 from pathlib import Path
@@ -30,6 +31,7 @@ class ReceiptClose(unittest.TestCase):
         extra = ["--cwd", str(self.proj)] if cmd in ("remember", "card") else []
         p = subprocess.run([sys.executable, str(ROOT / "scripts/memrove_v3.py"), "--vault", str(self.vault), "--state", str(self.state), cmd, *a, *extra],
                            env=self.env, capture_output=True, text=True)
+        p.stdout = unframe(p.stdout)
         if ok:
             self.assertEqual(p.returncode, 0, p.stderr)
         return p
@@ -56,9 +58,8 @@ class ReceiptClose(unittest.TestCase):
         a, _ = self.save(A_TEXT)
         b, err = self.save(B_TEXT)
         self.assertIn(f"neighbour rec:{a}", err)
-        self.assertIn(f"can the new record stand in for {a} everywhere?", err)
-        for cmd in (f"yes: memrove settle {b} {a} --replaces\n", f"memrove settle {b} {a} --rests-on --why-link \"<why>\"\n", f"neither: memrove settle {b} {a} --unrelated"):
-            self.assertIn(cmd, err)
+        self.assertIn(f"-> memrove settle {b} {a} --replaces | --rests-on | --refines | --contradicts | --unrelated", err)
+        self.assertIn("--replaces = the new record stands in for it everywhere", err)   # the meaning is said once
         self.assertEqual(self.pairs(), [(b, a, "open")])
         self.assertEqual(self.status(a), "active")   # nothing is changed by an unanswered neighbour
 
@@ -92,7 +93,7 @@ class ReceiptClose(unittest.TestCase):
         self.cli("settle", b, a, "--rests-on", "--why-link", "builds on it")
         self.assertEqual(self.sql("SELECT src,dst,type,why FROM graph_edges"), [(b, a, "rests_on", "builds on it")])
         self.cli("settle", b, a, "--undo")
-        self.assertEqual(self.sql("SELECT count(*) FROM graph_edges")[0][0], 0)
+        self.assertEqual(self.sql("SELECT type FROM graph_edges"), [("near",)])   # the undo puts the save's near edge back, and nothing else
         self.assertNotEqual(self.cli("settle", b, a, "--undo", ok=False).returncode, 0)   # nothing left to take back
         self.cli("settle", b, a, "--unrelated")
         self.assertEqual(self.pairs(), [(b, a, "unrelated")])
@@ -248,7 +249,7 @@ class ReceiptClose(unittest.TestCase):
         day = self.payload(b)["valid_from"][:10]
         boundary = f"REPLACED by {b} on {day}: history, do not use as current."
         self.assertEqual(self.cli("show", a).stdout.splitlines()[0], boundary)
-        self.assertNotIn("REPLACED", self.cli("show", b).stdout)   # a current record carries no boundary line
+        self.assertFalse(self.cli("show", b).stdout.startswith("REPLACED"))   # a current record carries no boundary line (its supersedes edge shows the old one's)
         self.sql("UPDATE records SET payload=json_remove(payload,'$.valid_to') WHERE id=?", a)   # an older replace may have no closed window: the neighbour summary must not print its text
         self.assertEqual(json.loads(self.cli("show", c).stdout)["edges"][0]["summary"], boundary)
 
@@ -461,7 +462,7 @@ class ReceiptClose(unittest.TestCase):
             if how == "remember":
                 b, _ = self.save(B_TEXT, "--replaces", h)
             else:
-                b, _ = self.save("Cobalt turbine maintenance schedule for winter")
+                b, _ = self.save("Cobalt turbine maintenance schedule for winter", "--rests-on", "none")
                 self.cli("settle", b, h, "--replaces")
             self.assertEqual(f.read_bytes(), before, how)   # comment and YAML untouched
             self.assertEqual((self.payload(b)["supersedes"], self.status(h), self.payload(h)["superseded_by"]), ([h], "superseded", [b]))
@@ -522,7 +523,7 @@ class ReceiptClose(unittest.TestCase):
         (self.state / "chatlog").mkdir(parents=True)
         (self.state / "chatlog" / "view.json").write_text(json.dumps({"T": 1234567}))
         note = ct.instruction(self.state)
-        self.assertIn("REPLACED is history; a newer record or the code beats it; name the conflict", note)
+        self.assertIn("REPLACED is history; name the conflict", note)   # the longer "newer record or the code beats it" went when the note learned when and how to search; "newer beats older" stays
         self.assertLessEqual(len(note.encode()), 500)
 
     def test_neighbour_step_error_still_saves_and_exits_zero(self):

@@ -97,5 +97,20 @@ class HeartbeatTest(unittest.TestCase):
         self.assertIn('yazici sessiz: chatlog', start())
 
 
+    def test_reflect_failure_is_named_at_once_and_a_good_night_clears_it(self):
+        hb.stamp(self.state, 'reflect', 'no answer', now=NOW - 3600)
+        self.assertIn('reflect', hb.line(self.state, NOW))
+        hb.stamp(self.state, 'reflect', now=NOW - 600)
+        self.assertEqual(hb.line(self.state, NOW), '')
+
+    def test_reflect_silent_for_over_two_days_is_named_only_with_new_messages(self):
+        hb.stamp(self.state, 'reflect', now=NOW - 40 * 3600)
+        self.message(datetime.fromtimestamp(NOW - 3600))
+        self.assertEqual(hb.line(self.state, NOW), '')   # one missed night
+        hb.stamp(self.state, 'reflect', now=NOW - 60 * 3600)
+        self.assertIn('reflect', hb.line(self.state, NOW))
+        self.assertEqual({r['writer']: r['status'] for r in hb.check(Path(self.tmp.name) / 'none', NOW)}['reflect'], 'unseen')   # never set up: not a fault
+
+
 if __name__ == '__main__':
     unittest.main()

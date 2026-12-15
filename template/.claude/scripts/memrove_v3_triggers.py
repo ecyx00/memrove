@@ -3,6 +3,7 @@
 notes/observed are not projections (an edit to the store would not reach their Markdown), and a sidecar keyed by id survives
 sync and a rebuild from Markdown. compile() joins it with the active records into <state>/triggers.json, the only file the
 PreToolUse hook reads (memrove_v3_jit)."""
+import contextlib
 import json
 import re
 import sqlite3
@@ -52,7 +53,7 @@ def entries(vault, state):
     from memrove_v3_context import is_dead  # one liveness rule for recall and triggers
     out, mapping = [], load(vault)
     now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
-    with sqlite3.connect(f"file:{Path(state) / 'memory.sqlite3'}?mode=ro", uri=True) as db:
+    with contextlib.closing(sqlite3.connect(f"file:{Path(state) / 'memory.sqlite3'}?mode=ro", uri=True)) as db:   # `with connect()` alone never closes it
         rows = [json.loads(p) for rid in mapping for (p,) in db.execute("SELECT payload FROM records WHERE id=?", (rid,))]
         gone = {s for (p,) in db.execute("SELECT payload FROM records WHERE payload LIKE '%\"supersedes\"%'") for s in (json.loads(p).get("supersedes") or [])}
     for r in rows:

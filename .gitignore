@@ -10,3 +10,4 @@ papercuts.md
 
 # local agent worktrees
 /.claude/
+docs/evidence/*/sources/

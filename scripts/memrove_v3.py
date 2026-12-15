@@ -6,7 +6,9 @@ Readers other than Claude Code, Codex or an interactive terminal (opencode, Gemi
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -18,8 +20,10 @@ HERE = Path(__file__).resolve().parent
 MODULES = HERE if (HERE / "memrove_v3_sync.py").exists() else HERE.parent / "template/.claude/scripts"
 sys.path.insert(0, str(MODULES))
 
+SEARCH_SOURCES = ("claude", "codex", "antigravity", "chatgpt", "cursor", "notebooklm", "copilot", "opencode", "antigravity-overview")
 RECORD_KINDS = ("decision", "rejected", "lesson", "preference", "note")
-WRITES_STATE = {"sync", "remember", "backfill", "rule-scope", "card", "trigger"}  # every other command opens the store read-only
+WRITES_STATE = {"sync", "remember", "infer", "connect", "proposals", "backfill", "rule-scope", "card", "trigger"}  # every other command opens the store read-only
+TOPIC_WRITES = ("backfill", "merge", "revert", "undo-model")  # of `topic`, only these write (a dry run reads); `topic <query>`, `topic --list` and `why` open the store read-only
 
 
 def default_state(vault) -> Path:
@@ -47,11 +51,34 @@ def current_session(cwd: Path):
     return newest.stem if newest else None
 
 
+def ex_session():
+    import memrove_v3_exposure as ex
+    return ex.env_session()
+
+
 def _expose(state, path, ids, slot):
-    """Exposure log of a give command (ids and a query hash only); a log problem never costs the command."""
+    """Exposure log of a give command (ids and a query hash only); a log problem never costs the command. Opening a record also logs `edge_open` for each edge line of this session that pointed at it."""
     try:
         import memrove_v3_exposure as ex
-        ex.log(state, path, ids, slot, ex.env_session())
+        ids = list(ids or ())
+        if not ids and path in ("search", "brief") and slot:   # a search that found nothing still counts as "searched" for G-ask: one row keyed by its query hash
+            ids = [f"none:{slot}"]
+        import memrove_v3_revise as revise
+        shas = {}
+        if path in revise.OPENED and (Path(state) / "memory.sqlite3").is_file():   # an open records the sha of what it showed; a chat message number is no record: no sha
+            import sqlite3
+            try:
+                db = sqlite3.connect(f"{(Path(state) / 'memory.sqlite3').resolve().as_uri()}?mode=ro", uri=True, timeout=2)
+                try:
+                    shas = {i: revise.sha_of(rec) for i in ids if (rec := revise._row(db, str(i).removeprefix("rec:")))}
+                finally:
+                    db.close()
+            except sqlite3.Error:   # locked: the open is still logged, with no sha (`reason` then keeps it out, as for an old row)
+                shas = {}
+        ex.log(state, path, ids, slot, ex.env_session(), shas)
+        if path in ("show", "zoom"):
+            for i in ids:
+                ex.log_edge_open(state, i, ex.env_session())
     except Exception:
         pass
 
@@ -68,18 +95,26 @@ def opt(*flags, **kw):
 
 
 def msg_id(v):
-    """A chat-log message number, or a stable import id (x-<hash>)."""
-    return v if v.startswith("x-") else int(v)
+    """A chat-log message number, or a stable import id (x-<hash>). Forms copied from output are read too: `#123`, `123+4` and `123 4` give 123."""
+    v = v.strip().lstrip("#")
+    return v if v.startswith("x-") else int(re.split(r"[+\s|]", v, maxsplit=1)[0])
 
 
 ON_OFF = dict(choices=("on", "off"))
+SETTLE_OPTIONS = [
+    opt("new"), opt("neighbour"), opt("--replaces", action="store_true"), opt("--rests-on", action="store_true"), opt("--refines", action="store_true"),
+    opt("--contradicts", action="store_true"), opt("--why-link", help="why the two records are linked (one sentence); required for every relation but --replaces"),
+    opt("--unrelated", action="store_true", help="they are not related: the pair is never offered or linked again"),
+    opt("--unlink", action="store_true", help="remove the links between the pair (not a replaces link: use --undo); the other end may be a write-up path"), opt("--undo", action="store_true", help="take the newest change to the pair back (a --keep too)"),
+    opt("--keep", action="store_true", help="review answer: <new> still holds although its basis <neighbour> changed; needs --why-link, answers that one change"),
+    opt("--retire", action="store_true", help="review answer: <new> is retired because its basis <neighbour> no longer holds; what rests on <new> is flagged in turn")]
 COMMANDS = {
     "init": ("Initialise local state; installs no hooks or services", []),
     "sync": ("Reconcile Markdown sources into local state", []),
     "wake": ("Chat memory: print the view (id+n|summary lines for the whole history), one part at a time", [
         opt("part", nargs="?", type=int, default=1), opt("--all", action="store_true", help="print every part")]),
     "zoom": ("Chat memory: open line id+n into the two lines it was made from; n=1 gives message id whole", [
-        opt("id", type=msg_id), opt("n", type=int), opt("--page", type=int, default=1)]),
+        opt("id", type=msg_id), opt("n", type=int, nargs="?", default=1), opt("--page", type=int, default=1)]),
     "date": ("Chat memory: the date and time of message id", [opt("id", type=msg_id)]),
     "doc": ("Print a docs write-up (or one section) that a search handle points to; indexed doc roots only", [
         opt("path"), opt("--section", help="heading of the section to print; default the whole file")]),
@@ -115,7 +150,7 @@ COMMANDS = {
         opt("--dry-run", action="store_true", help="report what would be imported; write nothing"),
         opt("--home", type=Path, help="home directory holding .codex / .gemini"),
         opt("--sample", type=int, default=5, help="sample size in the report")]),
-    "import-chats": ("Import chat history the live log does not read (Antigravity overview.txt, web exports) under stable x-<hash> ids; idempotent, no model calls", [
+    "import-chats": ("Import chat history the live log does not read (Antigravity overview.txt, web exports) under stable x-<hash> ids; idempotent; then Haiku subject cards for the new sessions (llm off: none)", [
         opt("--source", help="one reader name (default: all)"),
         opt("--full", action="store_true", help="also the agent's narration messages (default: user turns and final answers)"),
         opt("--dry-run", action="store_true", help="count only; write nothing"),
@@ -148,10 +183,23 @@ COMMANDS = {
         opt("--records", action="store_true", help="records only, all kinds, JSON"),
         opt("--compact", action="store_true", help="with --records: one line per hit"),
         opt("--json", action="store_true", help="JSON hits from Core.recall: access policy of --agent applied, chat and records merged"),
-        opt("--as-of", help="with --json: only what existed up to this day (YYYY-MM-DD)")]),
+        opt("--as-of", help="with --json: only what existed up to this day (YYYY-MM-DD)"),
+        opt("--source", choices=SEARCH_SOURCES, help="messages of one source only (no records or heads)")]),
+    "subject": ("The sessions where a query's subject is a main thread (Haiku subject cards: core in at least one window), most core windows first, then counts of the folded and the uncarded sessions and one line of related subjects; before cards exist, round 3's ranking. --keys / --build / --cards / --nodes / --merges maintain the layer", [
+        opt("query", nargs="?", default=""), opt("--keys", action="store_true", help="write the session key into old chat-log lines (once; only keyless lines change)"),
+        opt("--build", action="store_true", help="window vectors (EmbeddingGemma through modeld) and the tree; needs python with numpy and scipy (recall-config tree_python)"),
+        opt("--cards", action="store_true", help="Haiku subject cards for every window that has none (2 claude processes at once, --max-calls own cap instead of the daily one)"),
+        opt("--max-calls", type=int, default=400, help="with --cards or --merges: the run's own call cap"),
+        opt("--nodes", action="store_true", help="the node view: node count, the 10 largest nodes, Haiku-confirmed merges"),
+        opt("--merges", action="store_true", help="name vectors propose node merges, Haiku confirms them (asked once per pair; needs modeld)")]),
     "reflect": ("Nightly audit: marks, merges and closes (valid_to, never deletes) what two model passes agree on; dry unless --apply (calls the model; MEMROVE_NO_LLM=1 skips it)", [
         opt("--apply", action="store_true", help="act; without it nothing is written"), opt("--dry", action="store_true", help="the default; kept for old callers"), opt("--day", help="default: today"), opt("--until"), opt("--project")]),
     "show": ("One memory in full (id or unique prefix from a recall card)", [opt("id")]),
+    "trace": ("Tool calls, tool results and subagent text of Claude Code transcripts (secrets masked): t:<id>|date|project|session|kind|snippet", [
+        opt("query", nargs="?", default=""), opt("--limit", type=int, default=8, help="hits (default 8)"),
+        opt("--open", type=int, metavar="ID", help="one block in full, read back from its transcript (the id after t:)"),
+        opt("--sync", action="store_true", help="index the transcripts now, newest first, resumable; stops at 2 GiB free disk (creates the index on first use)"),
+        opt("--budget", type=float, help="with --sync: seconds after which no new transcript starts")]),
     "bridge": ("Join records to the chat log (source_msg_id, edge status, dangling concepts); dry unless --apply (the Haiku step calls the model)", [
         opt("--apply", action="store_true", help="write; without it nothing in the store changes"), opt("--dry", action="store_true", help="the default; kept for symmetry"),
         opt("--no-llm", action="store_true", help="code stages only"), opt("--max-calls", type=int, help="Haiku call budget (default 40; with --provenance: unlimited)"), opt("--cache", help="JSON file that keeps Haiku picks between runs"),
@@ -175,7 +223,8 @@ COMMANDS = {
         opt("--project", help="default: project of the current directory"), opt("--left-out", action="store_true", help="only the rules the size cap leaves out of the push"),
         opt("--cwd", default=".")]),
     "rule-scope": ("Set where a standing rule applies: global or one project name (overrides the model's judgement)", [
-        opt("id"), opt("scope", help="'global' or a project name")]),
+        opt("id"), opt("scope", help="'global' or a project name"),
+        opt("--audience", choices=("all", "main"), help="main: the rule is about the owner's own session, so delegated agents are not given it (default: unchanged)")]),
     "remember": ("Save one decision, rejected option, lesson, preference or note; prints the id", [
         opt("text"), opt("--kind", required=True, choices=RECORD_KINDS), opt("--why"),
         opt("--project", help="default: project root name of --cwd"),
@@ -183,21 +232,74 @@ COMMANDS = {
         opt("--quote", help="with --user: the owner's exact words (16+ chars) as written in their message, in their own language; refused when no user message holds them"),
         opt("--session", help="default: CLAUDE_CODE_SESSION_ID, else the newest transcript of --cwd"),
         opt("--replaces", "--supersedes", dest="supersedes", action="append", default=[], metavar="ID", help="record id (or unique prefix) this one replaces; pass it when this save reverses or narrows an earlier record; repeatable"),
-        opt("--rests-on", action="append", default=[], metavar="ID", help="record id (or unique prefix) this one builds on; repeatable, each needs a --why-link in the same order"),
+        opt("--rests-on", action="append", default=[], metavar="ID", help="record id (or unique prefix) this one builds on; repeatable, each needs a --why-link in the same order; `none` says it builds on nothing (a decision or rejection that follows records this session opened must say one or the other)"),
         opt("--why-link", action="append", default=[], metavar="SENTENCE", help="why the matching --rests-on record is linked (not --why, which is the record's own reason)"),
         opt("--from", dest="from_msg", type=int, help="chat-log message id the idea came from; needs --span"),
         opt("--span", help="5+ words copied verbatim from that message; checked by code, a fake one refuses the save"),
         opt("--check", help="read-only shell line that exits 0 while the record is true (allowlisted, 5 s); dry-run now, refused if it fails"),
         opt("--scope", help="where it was measured: repo, workload, n"),
-        opt("--topic", help="slug of the topic this decision belongs to; the newest entry per topic is its head (the nudge lists existing slugs)"),
+        opt("--topic", help="slug of the topic this decision belongs to; the newest entry per topic is its head"),
         opt("--trigger-tool", action="append", default=[], help="tool name the PreToolUse hook matches (Bash, Agent, ...); repeatable; needs --trigger"),
         opt("--trigger", help="regex over the command (Bash) or the JSON tool_input; the hook shows this record when a --trigger-tool call matches"),
         opt("--trigger-cwd", help="regex the working directory must also match"),
         opt("--trigger-deny", action="store_true", help="refuse the tool call instead of warning"),
         opt("--cwd", default=".")]),
-    "settle": ("Answer a neighbour a save showed: settle <new-id> <neighbour-id> --replaces | --rests-on --why-link \"<why>\" | --unrelated | --undo (takes a replace or rests-on back)", [
-        opt("new"), opt("neighbour"), opt("--replaces", action="store_true"), opt("--rests-on", action="store_true"),
-        opt("--why-link", help="why the new record rests on the neighbour (one sentence)"), opt("--unrelated", action="store_true"), opt("--undo", action="store_true")]),
+    "reason": ("Premises for a new conclusion: reason \"<question>\" | reason <record id>. Code lists the live records you have not opened in this session (what the record rests on, exceptions, what rests on it, "
+               "refinements, replacers, its topic) with id@sha and why each was picked; no model. Reason over them; abstains when none qualifies", [
+        opt("query"), opt("--project", help="default: the project of --cwd; a question seeds from it and project-less records"),
+        opt("--session", help="default: CLAUDE_CODE_SESSION_ID, else the newest transcript of --cwd"), opt("--cwd", default=".")]),
+    "infer": ("Save a conclusion drawn from 2+ stored records: infer \"<claim>\" --from <id>@<sha>,<id>@<sha> --why \"<why it follows>\". Code checks every premise (live, visible to you, not an inference, one project, "
+              "sha = the text `show` or `reason` printed) and saves the claim, its premises and their links in one step, or nothing. It is served labelled `inference (from ...)` and reviewed like any record that rests on others", [
+        opt("text", help="the claim"), opt("--from", dest="premises", action="append", required=True, metavar="ID@SHA[,ID@SHA]", help="the premises, each with the sha `memrove show` prints; at least 2, repeatable or comma-separated"),
+        opt("--why", required=True, help="one line: why the claim follows from the premises"), opt("--session", help="default: CLAUDE_CODE_SESSION_ID, else the newest transcript of --cwd"), opt("--cwd", default=".")]),
+    "connect": ("Join two records of different projects or topics through a structure they share: connect <idA> <idB> --how \"<the structure both share>\" --why \"<what it changes>\". "
+                "Both must have been served to this session (search, show, brief, or a remember candidate); one project needs two different topic attaches. Saved as a `connection` record resting on both ends, "
+                "id = the pair (a second connect returns exists, or refreshed when an end changed or the record was closed); `show` and `brief` of either end print it as `connection (A <-> B; by <agent>): how` while both ends are live and unchanged", [
+        opt("id_a", metavar="idA"), opt("id_b", metavar="idB"), opt("--how", required=True, help="the structure both records share (not the subject)"),
+        opt("--why", required=True, help="what the connection changes: what to do or avoid differently"),
+        opt("--session", help="default: CLAUDE_CODE_SESSION_ID, else the newest transcript of --cwd"), opt("--cwd", default=".")]),
+    "proposals": ("Inferences the nightly pass proposed (T3, never served as knowledge): `proposals` lists this project's open ones; `show <id>` prints the premises' text and the quoted spans; "
+                  "`accept <id> --why \"<your own words>\"` saves it as an inference (refused when a premise changed, when --why is empty or copies the proposal, or when it was answered); "
+                  "`reject <id> --why \"<reason>\"` keeps a tombstone that blocks the same premises; `candidates` = the clusters tonight's pass would send (no model call); "
+                  "`status` = flag, G3 numbers and the last nights; `on --user --quote \"<owner's words>\"` / `off` = the T3 flag", [
+        opt("rest", nargs="*", help="list | show ID | accept ID | reject ID | candidates | status | on | off"), opt("--why", help="accept and reject: your own words"),
+        opt("--project", help="default: the project of --cwd"), opt("--user", action="store_true", help="on: the owner says so (needs --quote)"),
+        opt("--quote", help="on: the owner's exact words, checked against the user messages of the chat log"),
+        opt("--session", help="default: CLAUDE_CODE_SESSION_ID, else the newest transcript of --cwd"), opt("--cwd", default=".")]),
+    "topic": ("Topic spine: `topic <query>` the matched topics with their dated positions and evidence message ids (open one with `zoom <id> 1`); `topic --list`; "
+              "`topic backfill [--dry-run] [--limit N] [--reseed]` attaches the live decision/rejected/lesson/preference records to topics (Haiku, closed list built per project first; under llm.lock and the daily cap); "
+              "`topic undo-model --via backfill [--dry-run]` takes back the attaches to model-named topics and those topics; `topic merge <from> <into>`, `topic revert <merge id>`", [
+        opt("rest", nargs="*", help="a query, or backfill | undo-model | merge FROM INTO | revert MERGE_ID"), opt("--list", action="store_true", help="list the topics"),
+        opt("--via", default="backfill", choices=("backfill", "j2"), help="undo-model: which writer's attaches to take back"),
+        opt("--origin", default="model", choices=("model", "cli", "writeup", "thread"), help="undo-model: attaches to topics of this origin (cli topics stay, their records are asked again)"),
+        opt("--project", help="query: default the project of --cwd, then every project; --list and backfill: all projects"),
+        opt("--dry-run", action="store_true", help="backfill: count what would be attached; write and ask nothing"), opt("--limit", type=int, help="backfill: at most this many records"),
+        opt("--reseed", action="store_true", help="backfill: run the thread/write-up seed again (it is skipped once done; a seed that could not read an input is not marked done)"),
+        opt("--max-calls", type=int, help="backfill: the run's own call cap instead of the daily one"), opt("--budget", type=int, default=1500, help="output size in tokens"), opt("--cwd", default=".")]),
+    "why": ("Why a record exists: the records it replaces and was replaced by, what it rests on and answers, its topic, and the chat messages behind each", [
+        opt("id"), opt("--budget", type=int, default=1500, help="output size in tokens"),
+        opt("--raw", action="store_true", help="after the answer, print the source chat messages in full (id, speaker, date), capped at --raw-chars"),
+        opt("--raw-chars", type=int, default=4000, help="--raw: total characters of message text printed")]),
+    "census": ("Provenance census of the live decision/lesson/rejected/preference records, each line n of N: pointer present, resolves to a chat-log message, span/quote found in it, "
+               "reachable by `search` on its own rare words, first_seen set. Read only; no model", [
+        opt("--no-reach", action="store_true", help="skip the reachability pass (it runs one search per record)"), opt("--limit", type=int, default=20, help="failing ids printed per line"),
+        opt("--out", help="write every failing id to this JSON file")]),
+    "provenance": ("Fill what code can prove: a missing content_msg (record text found in one message of its own session), content_sha on pointers whose span checks out, first_seen on rows without one. "
+                   "Dry unless --apply; --apply journals every change, --undo JOURNAL takes a journal back. Never overwrites a content_msg; no model", [
+        opt("--apply", action="store_true", help="write the plan"), opt("--undo", metavar="JOURNAL", help="take a journal back"),
+        opt("--journal", help="--apply: journal file (default: <state>/provenance-<time>.jsonl)"), opt("--sample", type=int, default=20, help="proposed matches printed with record and message text"),
+        opt("--out", help="write the whole plan (ids, fields, reasons) to this JSON file")]),
+    "settle": ("Answer a neighbour a save showed: settle <new-id> <neighbour-id> --replaces | --rests-on | --refines | --contradicts (each with --why-link \"<why>\") | --unrelated | --unlink (removes the pair's links; the neighbour may be a write-up path) | --undo (takes the newest change to the pair back) | --keep --why-link \"<why it still holds>\" | --retire (answer a `review:` line: <new> is the flagged record, <neighbour> the basis it names)", SETTLE_OPTIONS),
+    "link": ("Same as settle (an alias): link <id> <id> --replaces | --rests-on | --refines | --contradicts --why-link \"<why>\" | --unrelated | --unlink | --undo", SETTLE_OPTIONS),
+    "delete": ("Take a wrong record out of use: delete <id> --why \"<reason>\" (tombstone: reversible, what rests on it gets a `review:` line). The owner's own record needs --user --quote; --hard erases the text, derived copies and backups "
+               "(always --user --quote; --dry lists what would go; --project/--session scope only with --hard); --undo <id> restores a tombstone this command made", [
+        opt("id", nargs="?"), opt("--why", help="the reason, one sentence (kept in the audit row)"), opt("--hard", action="store_true", help="erase: needs --user --quote"),
+        opt("--dry", action="store_true", help="--hard: list what would go, delete nothing"), opt("--undo", action="store_true", help="restore a tombstone made by delete (not a hard one)"),
+        opt("--user", action="store_true", help="the owner says so (needs --quote)"), opt("--quote", help="with --user: the owner's exact words (16+ chars), checked against the user messages of the chat log"),
+        opt("--project", help="scope: every record of the project (--hard only)"), opt("--session", help="scope: every record of the session (--hard only)"),
+        opt("--chat-message", nargs="+", metavar="REF", help="imported or chat-log messages (imports:<id>, chatlog:<n>, or a bare number (chat log) / x-... id (import)): --hard erases memrove's copy (the dashboard's erase; needs --user --quote), without it they are only hidden; --dry lists them")]),
+    "dashboard": ("Local page (127.0.0.1, random token in the URL) to see what memrove holds - records, imported chats, personal-data matches - and delete what you choose; Ctrl-C stops it", [
+        opt("--port", type=int, default=0, help="default: a free port"), opt("--no-open", action="store_true", help="print the URL, do not open the browser")]),
     "trigger": ("Make a record fire in the PreToolUse hook: trigger <id> --tool T --match RX (RX runs on tool_input.command if a string, else the JSON tool_input) [--cwd RX] [--deny]; trigger --list; trigger <id> --clear", [
         opt("id", nargs="?"), opt("--tool", action="append", default=[]), opt("--match"), opt("--cwd"),
         opt("--deny", action="store_true"), opt("--clear", action="store_true"), opt("--list", action="store_true")]),
@@ -210,7 +312,7 @@ COMMANDS = {
         opt("--did", action="append", default=[], help="what was done; repeatable"), opt("--why", action="append", default=[], help="why; repeatable"),
         opt("--open", action="append", default=[], help="what is still open; repeatable"), opt("--next", default="", help="the first step next time"),
         opt("--project", help="default: project root name of --cwd"), opt("--session", help="default: CLAUDE_CODE_SESSION_ID, else the newest transcript of --cwd"),
-        opt("--cwd", default=".")]),
+        opt("--cwd", default="."), opt("--repair-dates", action="store_true", help="one-time repair: give cards drafted without a date their draft day; writes no card")]),
 }
 
 
@@ -316,6 +418,12 @@ def cmd_rebrief(args, ctx):
 def cmd_doc(args, ctx):
     import memrove_v3_docsearch
     print(memrove_v3_docsearch.show(args.path, args.section))
+    _expose(ctx.state, "doc", [str(Path(args.path).expanduser().resolve())], args.section)   # an opened doc counts as served for the use gates
+    try:   # an open of a write-up an edge line pointed at
+        import memrove_v3_exposure as ex
+        ex.log_edge_open(ctx.state, str(Path(args.path).expanduser().resolve()), ex.env_session())
+    except Exception:
+        pass
     return 0
 
 
@@ -334,7 +442,11 @@ def cmd_grab(args, ctx):
 def cmd_brief(args, ctx):
     import memrove_v3_docsearch as ds
     cwd = Path(args.cwd).expanduser().resolve()
-    print(ds.brief(ctx.state, args.topic, cwd, args.project or project_name(cwd, ctx.state), args.max))
+    cwd = ds.root_of(args.project) or cwd if args.project else cwd   # --project names a repo: ask from its root
+    out = ds.brief(ctx.state, args.topic, cwd, args.project or project_name(cwd, ctx.state), args.max)
+    print(out)
+    import memrove_v3_exposure as ex
+    _expose(ctx.state, "brief", ex.shown(out), qhash_of(args.topic))   # a doc path or record the brief printed counts as served
     return 0
 
 
@@ -460,6 +572,7 @@ def cmd_doctor(args, ctx):
     import memrove_v3_llm
     import memrove_v3_preferences
     import memrove_v3_references
+    import memrove_v3_gates
     from memrove_v3_secrets import health as secret_health
     store = ctx.store(read_only=False)  # a fresh runtime is created, not an error
     report["preferences"] = memrove_v3_preferences.read(ctx.vault)
@@ -478,14 +591,55 @@ def cmd_doctor(args, ctx):
                 "heads": "off (MEMROVE_HEADS=0)" if not memrove_v3_heads.enabled() else "on",
                 "line": f"{bare} write-ups in the last 7 days without a topic" + (f"; front matter on {total - bare}/{total} ({round(100 * (total - bare) / total)}%)" if total else "")}
     _guarded(report, "topic_heads", topic_heads)
+    def row3():
+        import memrove_v3_row3
+        return memrove_v3_row3.report(state)
+    _guarded(report, "row3_gate", row3)
     _guarded(report, "llm", lambda: memrove_v3_llm.doctor(store))
+    def conflicts():
+        import memrove_v3_capture
+        from types import SimpleNamespace
+        c = memrove_v3_capture.conflict_status(SimpleNamespace(state=state, store=store))
+        return {**c, **({"warning": "over the cap with unresolved rows: each holds the only copy of a blocked capture text; read capture-conflicts.jsonl and re-save or forget them"} if c["rows"] > c["cap"] and c["unresolved"] else {})}
+    _guarded(report, "capture_conflicts", conflicts)
     _guarded(report, "context_health", lambda: memrove_v3_health.report(state))
+    _guarded(report, "hook_wiring", lambda: memrove_v3_health.wiring(ctx.vault))
+    def blank_cards():
+        import memrove_v3_card
+        n = memrove_v3_card.blank_count(state)
+        return {"without_valid_from": n, **({"fix": "memrove card --repair-dates"} if n > 0 else {})}
+    _guarded(report, "handoff_cards", blank_cards)
     _guarded(report, "companion_hygiene", lambda: companion.hygiene(ctx.vault, state))
     _guarded(report, "instruction_references", lambda: memrove_v3_references.check(ctx.vault))
+    _guarded(report, "use_gates", lambda: memrove_v3_gates.doctor(state))   # one line per gate, last 7 days
+    import memrove_v3_connect
+    _guarded(report, "connections", lambda: memrove_v3_connect.doctor(state))
+    import memrove_v3_delete
+    _guarded(report, "deletes", lambda: memrove_v3_delete.counts(state))   # audit rows of `memrove delete`, by mode and actor
     sync_status = (report["hook-health.json"] or {}).get("sync", {}).get("status")
     report["status"] = ("needs_attention" if sync_status in ("conflict", "degraded") or report["hook-error.json"]
                         else "pending" if queue else "observed_metadata" if done else "never_seen")
     return emit(report)
+
+
+def cmd_delete(args, ctx):
+    quote = None
+    if args.user:   # same check as remember --user: the owner's words must be in a user message of the chat log
+        import memrove_v3_evidence as evidence
+        quote = evidence.owner_quote(ctx.state, args.quote, args.why, current_session(Path.cwd()))
+        if not quote:
+            raise ValueError("the owner's words were not found in a user message of the chat log; copy 16+ characters of the owner's own message into --quote \"<exact words>\" and run again")
+    if args.chat_message:
+        if args.id or args.undo or args.project or args.session:
+            raise ValueError("--chat-message takes message refs only: no record id, --undo or scope")
+        if args.hard and not args.dry and not quote:
+            raise ValueError("--hard erases memrove's copy of the messages and cannot be undone: it needs --user --quote \"<the owner's exact words>\"")
+        if not (args.dry or args.why):
+            raise ValueError("delete needs --why \"<reason>\"")
+        import memrove_v3_dashboard as dashboard
+        return emit(dashboard.erase_messages(ctx.core(), ctx.state, args.chat_message, "erase" if args.hard else "hide", agent_of(args), args.why, dry=args.dry), ensure_ascii=False)
+    import memrove_v3_delete as delete
+    return emit(delete.run(ctx.core(), ctx.state, args, agent_of(args), bool(quote)), ensure_ascii=False)
 
 
 def cmd_compact(args, ctx):
@@ -514,14 +668,20 @@ def cmd_import_sessions(args, ctx):
 
 def cmd_import_chats(args, ctx):
     import memrove_v3_imports as imports
-    out = imports.run(ctx.state, args.home, args.source, args.full, args.dry_run)
+    new = set()
+    out = imports.run(ctx.state, args.home, args.source, args.full, args.dry_run, new)
     if args.extract and not args.dry_run:
         out["extract"] = imports.extract(ctx.engine(), ctx.vault, ctx.state, args.max_cost)
+    if not args.dry_run:   # an import brings its sessions into the subject graph: Haiku cards for the windows that have none
+        import memrove_v3_subcard as subcard
+        out["cards"] = subcard.build(ctx.state, ctx.vault, {"left": 200, "calls": 0, "cost": 0.0}, 2, keys=new)   # only the sessions this import touched
     return emit(out)
 
 
 def cmd_search(args, ctx):
     ok = getattr(args, "visible", None)
+    if args.source and (args.json or args.records):
+        raise ValueError("--source works on the text output, not with --json or --records")
     if args.json:
         if args.since or args.until or args.history:
             raise ValueError("--json does not take --since, --until or --history; use --as-of DAY")
@@ -542,20 +702,133 @@ def cmd_search(args, ctx):
     if not args.query.strip() and not (args.since or args.until):
         raise ValueError("search needs a query or --since / --until")
     import memrove_v3_chatsearch as chat_search
-    out = chat_search.search(ctx.state, args.query, *([args.limit] if args.limit else []), since=args.since, until=args.until, history=args.history)
-    print(_reader_lines(out, ok) if ok else out)
-    _expose(ctx.state, "search", [m.group(1) for ln in out.splitlines() if (m := re.match(r"^(\d+|x-[0-9a-f]+|rec:[^|]+)\|", ln))], qhash_of(args.query))
+    import memrove_v3_exposure as ex
+    edges = {}
+    out = chat_search.search(ctx.state, args.query, *([args.limit] if args.limit else []), since=args.since, until=args.until, history=args.history, source=args.source, edges=edges)
+    out = _review_tags(ctx.state, _inference_lines(ctx.state, _reader_lines(out, ok) if ok else out), ok)
+    print(out)
+    if not ok:  # a reader below local never gets the trace lane (tool output is unfiltered by egress labels)
+        import memrove_v3_trace as trace
+        if line := trace.pointer(ctx.state, args.query):
+            print(line)
+    _expose(ctx.state, "search", [m.group(1) for ln in out.splitlines() if (m := re.match(r"^(\d+|x-[0-9a-f]+|rec:[^|]+)\|", ln))] + ex.shown(out), qhash_of(args.query))   # + doc paths and heads the output names
+    if edges:   # log, never rank: each edge line shown, with the query and the record at its other end
+        try:
+            ex.log_edges(ctx.state, edges.values(), qhash_of(args.query), ex.env_session())
+        except Exception:
+            pass
+    return 0
+
+
+def cmd_subject(args, ctx):
+    import memrove_v3_chatsearch as chat_search
+    import memrove_v3_subject as subject
+    if args.keys or args.build or args.cards or args.nodes or args.merges:
+        import memrove_v3_subcard as subcard
+        budget = lambda: {"left": args.max_calls, "calls": 0, "cost": 0.0}
+        return emit({**({"keys": subject.keys(ctx.state)} if args.keys else {}), **({"build": subject.build(ctx.state)} if args.build else {}),
+                     **({"cards": subcard.build(ctx.state, ctx.vault, budget(), 2)} if args.cards else {}),
+                     **({"merges": subcard.propose_merges(ctx.state, ctx.vault, budget())} if args.merges else {}),
+                     **({"nodes": subcard.node_stats(ctx.state)} if args.nodes else {})}, ensure_ascii=False)
+    if not args.query.strip():
+        raise ValueError("subject needs a query, --keys or --build")
+    import memrove_v3_subcard as subcard
+    lines, _ = (subcard.full if subcard.available(ctx.state) else subject.full)(ctx.state, args.query)
+    print("\n".join(lines) if lines else "no session carries the query words (or no keys: memrove subject --keys)")
     return 0
 
 
 def cmd_reflect(args, ctx):
     if args.apply and args.dry:
         raise SystemExit("reflect: --apply and --dry exclude each other")
+    if not args.apply:
+        return _reflect(args, ctx)
+    import memrove_v3_night as night
+    with night.lock(ctx.state) as got:   # one night at a time: a manual run and the launchd catch-up (memrove_v3_night) never overlap
+        if not got:
+            raise SystemExit("reflect: another night is running (state/night.lock)")
+        return _reflect(args, ctx)
+
+
+def _reflect(args, ctx):
     scope = {"agent": agent_of(args), **({"project": args.project} if args.project else {})}
-    return emit(ctx.core().reflect(scope=scope, kind="dream", day=args.day, until=args.until, dry=not args.apply), ensure_ascii=False)
+    core, revised = ctx.core(), None
+    if args.apply:   # the nightly job: revision runs with no session open, before the model pass can fail (once a day, idempotent; a failed step is reported, not hidden)
+        import memrove_v3_revise as revise
+        try:
+            revised = revise.scan(core.sync, ctx.state)
+        except Exception as exc:
+            revised = {"error": f"{type(exc).__name__}: {exc}"}
+    res = core.reflect(scope=scope, kind="dream", day=args.day, until=args.until, dry=not args.apply)
+    t3 = None
+    if args.apply:   # T3, the nightly proposer: after the revise scan and the audit, inside the same daily cap; a failure is reported, never hides the audit
+        import memrove_v3_propose as propose
+        try:
+            t3 = propose.night(core, ok=getattr(args, "visible", None))
+        except Exception as exc:
+            t3 = {"error": f"{type(exc).__name__}: {exc}"}
+    if args.apply:   # doctor and SessionStart read this: every model call failing is a failed night, whatever the exit code
+        blocked = res.get("stop") in ("token-cap", "disabled", "budget", "usage-unreadable") and not res["answers"]   # the model never ran: a stopped night is not a healthy one
+        failed = res["errors"][0] if res["errors"] and not res["answers"] else f"stopped: {res['stop']}" if blocked else None
+        _reflect_beat(ctx.state, failed)
+        if not args.project:   # the night stamp (memrove_v3_night): a stricter test than the heartbeat's (any error or stop, T3 and revise included), under the lock cmd_reflect holds
+            import memrove_v3_night as night
+            if failed is None and night.completed(ctx.state, res, revised, t3):
+                night.write_stamp(ctx.state, res["until"], res["day"])
+    if getattr(args, "visible", None):   # a restricted reader may run the pass (it only writes to the local store) but gets counts, never record text or ids
+        res = {**{k: res[k] for k in ("day", "until", "calls", "answers", "tokens", "errors", "stop", "dry")}, **{k: len(res[k]) for k in ("marked", "merged", "closed", "proposals")}}
+    if revised is not None:
+        res["revise"] = revised
+    if t3 is not None:   # counts only: no proposal text and no ids
+        res["t3"] = {k: v for k, v in t3.items() if k in ("day", "stop", "tokens", "calls", "answers", "clusters", "proposed", "dropped", "gate", "error", "reaped")}
+    return emit(res, ensure_ascii=False)
+
+
+def _reflect_beat(state, error=None):
+    from memrove_v3_heartbeat import stamp
+    stamp(state, "reflect", error)
 
 
 MESSAGE_LINE = re.compile(r"^(\d+|x-[0-9a-f]+)\|")
+
+
+def _review_tags(state, text, ok):
+    """Each `rec:<id>|...` hit whose record is under review gets its review line under it."""
+    import memrove_v3_revise as revise
+    flag = revise.flags(state, [m.group(1) for ln in text.splitlines() if (m := re.match(r"^rec:([^|]+)\|", ln))], ok)
+    return "\n".join(ln + (f"\n  {flag[m.group(1)]}" if (m := re.match(r"^rec:([^|]+)\|", ln)) and m.group(1) in flag else "") for ln in text.splitlines()) if flag else text
+
+
+def _inference_lines(state, text):
+    """The page holds at most 2 inferences, a premise above its inference, and each inference hit says what it is under its line (inference (from A, B; by X)).
+    A hit moves as a block: its REPLACED boundary line above it and its indented lines (neighbours, review tags) below it go with it."""
+    import memrove_v3_infer as infer
+    lines, hit = text.splitlines(), re.compile(r"^rec:([^|]+)\|")
+    blocks, out, i = [], [], 0   # out: page lines, with an int where the k-th hit block stood
+    while i < len(lines):
+        lead = [lines[i]] if lines[i].startswith("REPLACED ") and i + 1 < len(lines) and hit.match(lines[i + 1]) else []
+        if lead or hit.match(lines[i]):
+            j = i + len(lead) + 1
+            while j < len(lines) and lines[j][:1] in (" ", "\t"):
+                j += 1
+            blocks.append((hit.match(lines[i + len(lead)]).group(1), len(lead), lines[i:j]))
+            out.append(len(blocks) - 1)
+            i = j
+        else:
+            out.append(lines[i])
+            i += 1
+    kept = infer.arrange(state, blocks, lambda b: b[0])
+    tags = infer.labels(state, [b[0] for b in kept])
+    if kept == blocks and not tags:
+        return text
+    page = []
+    for x in out:
+        if isinstance(x, str):
+            page.append(x)
+        elif x < len(kept):   # the slots past the kept blocks (capped inferences) go
+            rid, n, body = kept[x]
+            page += body[:n + 1] + ([f"  {tags[rid]}"] if rid in tags else []) + body[n + 1:]
+    return "\n".join(page)
 
 
 def _reader_lines(text, ok):
@@ -565,7 +838,7 @@ def _reader_lines(text, ok):
     for ln in text.splitlines():
         if ln.startswith("REPLACED "):   # the boundary line goes with the row after it, only when that row stays, and without a replacer id the reader may not see
             boundary = _boundary(ln, ok)
-        elif MESSAGE_LINE.match(ln) or ((m := re.match(r"^rec:([^|]+)\|", ln)) and ok(m.group(1))):
+        elif MESSAGE_LINE.match(ln) or ln.startswith(("sessions ", "subject ")) or re.match(r"^\d+ sessions matched: ", ln) or ((m := re.match(r"^rec:([^|]+)\|", ln)) and ok(m.group(1))):
             ln = re.sub(r"\[replaced by (\S+?)\]", lambda t: t[0] if ok(t[1]) else "[replaced]", ln)   # the row's own tag names the replacer too
             keep += [boundary, ln] if boundary else [ln]
             boundary = None
@@ -610,6 +883,11 @@ def cmd_show(args, ctx):
     ok = getattr(args, "visible", None)
     if ok and not ok(args.id):
         raise PermissionError(f"record {args.id} is not shown to this reader (egress label); the owner can set MEMROVE_READER=local for a harness that may see every record")
+    if args.id.isdigit():   # a chat message number from a search line: agents open it with show (72-81 show calls per arm returned nothing in the 2026-11-28 replay)
+        import memrove_v3_chattree as tree
+        print(tree.zoom(ctx.state, msg_id(args.id), 1))
+        _expose(ctx.state, "zoom", [args.id], "n=1 via show")
+        return 0
     out = show(ctx.store(), args.id.removeprefix("rec:"))
     _expose(ctx.state, "show", [str(out.get("id") if isinstance(out, dict) else args.id)], None)
     if ok and isinstance(out, dict):   # the replacer's id is that record's too: drop it, keep that it was replaced (the REPLACED line below)
@@ -617,6 +895,15 @@ def cmd_show(args, ctx):
             if isinstance(out.get(key), list):
                 out[key] = [i for i in out[key] if ok(str(i))]
     if isinstance(out, dict) and out.get("kind") != "thread":
+        import memrove_v3_revise as revise
+        if flag := revise.flags(ctx.state, [out.get("id", "")], ok).get(out.get("id", "")):
+            out["review"] = flag   # a record whose basis changed says so wherever it is read
+        import memrove_v3_infer as infer
+        if tag := infer.labels(ctx.state, [out.get("id", "")]).get(out.get("id", "")):
+            out["inference"] = tag   # a conclusion says what it was drawn from wherever it is read
+        import memrove_v3_connect as connect
+        if lines := connect.serve(ctx.state, [out.get("id", "")], ok, ex_session()):
+            out["connections"] = lines   # built now from both ends: hidden when an end is retired or the reader may not see both
         import memrove_v3_neighbours as neighbours
         edges = [e for e in neighbours.edges_of(ctx.state, out.get("id", "")) if not ok or ok(str(e.get("id", "")))]   # a neighbour's summary is record text too
         if ok:   # a replaced neighbour's summary is its REPLACED line: the same replacer-id check as the boundary line
@@ -625,7 +912,30 @@ def cmd_show(args, ctx):
             out["edges"] = edges
         if boundary := neighbours.replaced(ctx.state, out.get("id", "")):
             print(_boundary(boundary, ok))   # before the record, so a reader meets it first
+        if out.get("status") == "deleted_by_user":
+            print(f"DELETED: {out.get('id')} was deleted and is not in use; do not rely on it (memrove delete --undo {out.get('id')} restores one this command deleted)")
+    if isinstance(out, dict) and out.get("kind") == "connection":   # the same read-time rule as the line under an end: an end retired or hidden hides it, a changed end marks it
+        import memrove_v3_connect as connect
+        seen = connect.read_state(ctx.state, out.get("id", ""), ok)
+        if seen == "hidden":
+            out = {"id": out.get("id"), "kind": "connection", "hidden": "an end of this connection is retired, private or not visible to this reader; open the ends with show"}
+        elif seen == "changed":
+            out["connection_note"] = connect.CHANGED.strip(" ()")
     return emit(out, ensure_ascii=False)
+
+
+def cmd_trace(args, ctx):
+    import memrove_v3_trace as trace
+    if args.open is not None:
+        print(trace.open_block(ctx.state, args.open))
+    elif args.sync:
+        res = trace.sync(ctx.state, budget=args.budget)
+        print(f"trace sync: {res['files']} files, {res['blocks']} blocks, {res['behind']} files behind" + (f", error: {res['error']}" if res["error"] else "") + (", another sync holds the lock" if res["locked"] else ""))
+    elif args.query.strip():
+        print(trace.search(ctx.state, args.query, args.limit))
+    else:
+        raise ValueError("trace needs a query, --open ID or --sync")
+    return 0
 
 
 def cmd_remember(args, ctx):
@@ -638,19 +948,28 @@ def cmd_remember(args, ctx):
     quote = None
     if args.user:  # an agent's --user claim is trusted only when the owner's words are in the chat log
         import memrove_v3_evidence as evidence
-        quote = evidence.owner_quote(ctx.state, args.quote, args.why)
+        quote = evidence.owner_quote(ctx.state, args.quote, args.why, args.session or current_session(cwd))
         if not quote:
             raise ValueError("the owner's words were not found in a user message of the chat log; copy 16+ characters of the owner's own message, in their language, into --quote \"<exact words>\" and run again; do not drop --user for the owner's correction, because a record without it never becomes a standing rule")
     import memrove_v3_suspense as suspense
     engine = ctx.engine()
-    if len(args.rests_on) != len(args.why_link) or not all(w.strip() for w in args.why_link):
+    none = [r.strip().lower() == "none" for r in args.rests_on]
+    if any(none) and (len(args.rests_on) != 1 or args.why_link):
+        raise ValueError("--rests-on none stands alone: no other --rests-on and no --why-link")
+    rests_on = [] if any(none) else args.rests_on
+    if len(rests_on) != len(args.why_link) or not all(w.strip() for w in args.why_link):
         raise ValueError("each --rests-on needs its own non-empty --why-link, in the same order")
-    item = {"kind": args.kind, "text": args.text, "why": args.why, "project": project, "user": args.user, "quote": quote, "source": "memrove-cli",
-            "topic": args.topic, "check": args.check, "measured": args.scope}
     sess = args.session or current_session(cwd)
+    import memrove_v3_revise as revise
+    cands = revise.candidates(ctx.state, sess) if args.kind in ("decision", "rejected") else []
+    if cands and not (rests_on or args.supersedes or any(none)):   # nothing is saved: the refusal carries the text and the command to run again
+        print(revise.refusal(args, cands), file=sys.stderr)
+        return 2
+    item = {"kind": args.kind, "text": args.text, "why": args.why, "project": project, "user": args.user, "quote": quote, "source": "memrove-cli",
+            "topic": args.topic, "check": args.check, "measured": args.scope, "rests_on_none": any(none)}
     import memrove_v3_prov as prov
     item["provenance"] = prov.remember_fields(ctx.state, sess, args.from_msg, args.span)  # raises on a fake --from/--span: nothing is saved
-    result = ctx.core().ingest(item, scope={"agent": agent_of(args), "session": sess, "skip": [*args.supersedes, *args.rests_on]})[0]   # evidence mark, access check and relate run inside; relate skips the ids this save links
+    result = ctx.core().ingest(item, scope={"agent": agent_of(args), "session": sess, "skip": [*args.supersedes, *rests_on]})[0]   # evidence mark, access check and relate run inside; relate skips the ids this save links
     if result["status"] == "denied":
         raise PermissionError("access.json does not let this agent write; pass --agent or set MEMROVE_AGENT")
     if result["status"] == "forgotten":
@@ -659,9 +978,10 @@ def cmd_remember(args, ctx):
         print(result["id"] + " (exists)", file=sys.stderr)
     print(result["id"])
     replaced = []
-    if args.supersedes or args.rests_on:   # also for a record that already exists; the record is saved; a bad target or a failed link is reported, never a lost save
+    seen = [c[0] for c in cands] if result["status"] != "exists" else []   # an old record is never given the edges of a later session
+    if args.supersedes or rests_on or seen:   # also for a record that already exists; the record is saved; a bad target or a failed link is reported, never a lost save
         try:
-            replaced, errors = suspense.answer(engine, result["id"], args.supersedes, list(zip(args.rests_on, (" ".join(w.split()) for w in args.why_link))), sess, getattr(args, "visible", None))
+            replaced, errors = suspense.answer(engine, result["id"], args.supersedes, list(zip(rests_on, (" ".join(w.split()) for w in args.why_link))), sess, getattr(args, "visible", None), seen)
             for e in errors:
                 print(e, file=sys.stderr)
         except Exception as exc:
@@ -669,28 +989,192 @@ def cmd_remember(args, ctx):
     if trigger:
         memrove_v3_triggers.set_trigger(ctx.vault, ctx.state, result["id"], trigger)
     if result["status"] != "exists":
-        try:  # write-time linking: queue the record, a detached worker makes the model call
+        try:  # write-time linking (the `relates` linker, off unless llm-config.json says graph_relates: true): queue the record, a detached worker makes the model call
             import memrove_v3_graph as graph
-            graph.enqueue(ctx.state, result["id"])
-            graph.kick(ctx.vault, ctx.state, Path(__file__).resolve())
+            import memrove_v3_queue as queue
+            if queue.flag(ctx.state, "graph_relates"):
+                graph.enqueue(ctx.state, result["id"])
+                graph.kick(ctx.vault, ctx.state, Path(__file__).resolve())
         except Exception:
             pass
-    if getattr(args, "visible", None):   # the nudge and topic lines quote other records and write-ups unfiltered: only a local reader gets them
+    if result["status"] != "exists" and args.kind != "note":   # connection candidates: other projects' lessons and rejected records, filtered by egress for a restricted reader
+        import memrove_v3_connect as connect
+        found = connect.candidates(ctx.state, result["id"], project, args.why, getattr(args, "visible", None))
+        if found:
+            print(f"connection candidates (other project; judge it yourself; memrove connect {result['id']} <id> --how \"<structure both share>\" --why \"<what it changes>\"):", file=sys.stderr)
+            for cid, proj, kind, text in found:
+                print(f"- {cid} [{proj}] {kind}: {text}", file=sys.stderr)
+            _expose(ctx.state, "candidate", [result["id"], *[c[0] for c in found]], result["id"])   # served: the new record is the author's own, the candidates were shown
+    if getattr(args, "visible", None):   # the nudge lines quote other records and write-ups unfiltered: only a local reader gets them
         return 0
     if result["status"] != "exists" and args.kind != "note":   # offer() never raises: the record is already saved
         for line in suspense.offer(engine, ctx.state, project, args.text, result["id"], sess, set(replaced)):
             print(line, file=sys.stderr)
     for p in result.get("proposals") or []:  # relate_new (MEMROVE_RELATE=1): older records this one may replace
         print(f"relate proposal: {p['src']} may replace {p['dst']}: {p['why']}", file=sys.stderr)
-    if args.kind in ("decision", "rejected"):
-        try:
-            from memrove_v3_nudge import topic_line
-            line = topic_line(ctx.state, project)
-            if line:
-                print(line, file=sys.stderr)
-        except Exception:
-            pass
     return 0
+
+
+def cmd_reason(args, ctx):
+    import memrove_v3_infer as infer
+    cwd = Path(args.cwd).expanduser().resolve()
+    print(infer.reason(ctx.state, args.query, args.session or current_session(cwd), getattr(args, "visible", None), project=getattr(args, "project", None) or project_name(cwd, ctx.state)))
+    return 0
+
+
+def cmd_infer(args, ctx):
+    import memrove_v3_access as access
+    import memrove_v3_infer as infer
+    agent = agent_of(args)
+    if not access.can_write(access.load(ctx.state), agent):
+        raise PermissionError("access.json does not let this agent write; pass --agent or set MEMROVE_AGENT")
+    froms = [p for chunk in args.premises for p in chunk.split(",") if p.strip()]
+    rid, status = infer.infer(ctx.engine(), args.text, froms, args.why, args.session or current_session(Path(args.cwd).expanduser().resolve()), agent, getattr(args, "visible", None))
+    if status.startswith("exists"):
+        held = [p for p in status.partition(":")[2].split(",") if p]
+        print(rid + " (exists)" + (f"; a review is open on {', '.join(held)}: its premise changed since the save, so the bundle keeps the old sha - "
+                                   f"read it again, then `memrove settle {rid} {held[0]} --keep --why-link \"<why it still holds>\"` or --retire" if held else ""), file=sys.stderr)
+    print(rid)
+    return 0
+
+
+def cmd_connect(args, ctx):
+    import memrove_v3_access as access
+    import memrove_v3_connect as connect
+    agent = agent_of(args)
+    if not access.can_write(access.load(ctx.state), agent):
+        raise PermissionError("access.json does not let this agent write; pass --agent or set MEMROVE_AGENT")
+    rid, status = connect.connect(ctx.engine(), args.id_a, args.id_b, args.how, args.why, args.session or current_session(Path(args.cwd).expanduser().resolve()), agent, getattr(args, "visible", None))
+    if status != "created":   # exists = a true no-op (not a save); refreshed = the stored pair was changed or closed and is written again
+        print(f"{rid} ({status})", file=sys.stderr)
+    print(rid)
+    return 0
+
+
+def cmd_proposals(args, ctx):
+    import memrove_v3_access as access
+    import memrove_v3_evidence as evidence
+    import memrove_v3_propose as propose
+    from datetime import date, timedelta
+    cwd, ok = Path(args.cwd).expanduser().resolve(), getattr(args, "visible", None)
+    verb, rest, agent = (args.rest or ["list"])[0], (args.rest or [])[1:], agent_of(args)
+    session = args.session or current_session(cwd)
+    if verb in ("accept", "reject", "on", "off") and not access.can_write(access.load(ctx.state), agent):
+        raise PermissionError("access.json does not let this agent write; pass --agent or set MEMROVE_AGENT")
+    if verb in ("accept", "reject", "show") and len(rest) != 1:
+        raise ValueError(f"usage: proposals {verb} <id>")
+    if verb == "accept":
+        print(propose.accept(ctx.engine(), rest[0], args.why, agent, session, ok))
+    elif verb == "reject":
+        print(propose.reject(ctx.engine(), rest[0], args.why, agent, ok))
+    elif verb in ("on", "off"):
+        if verb == "on" and not (args.user and evidence.owner_quote(ctx.state, args.quote, "", session)):
+            raise ValueError("only the owner turns T3 on again: --user --quote \"<the owner's exact words>\" (checked against the user messages of the chat log)")
+        propose.set_flag(ctx.state, verb == "on", "owner" if verb == "on" else agent, " ".join((args.quote or args.why or "").split())[:200])
+        print(f"T3 {verb}")
+    else:
+        with ctx.store()._connect() as db:
+            if verb == "show":
+                print(propose.show(db, rest[0], ok))
+            elif verb == "candidates":   # the dry run: what the pass would send, no model call, nothing written
+                import memrove_v3_reflect as reflect
+                since = (date.today() - timedelta(days=1)).isoformat()
+                clusters = propose.candidates(db, since, ok)
+                print(json.dumps({"since": since, "clusters": len(clusters), "tokens_estimate": sum(reflect._est(propose.SYSTEM, propose._payload(c)) for c in clusters),
+                                  "list": [{"project": c["project"], "records": len(c["ids"]), "chars": len(propose._payload(c)), "premises": c["ids"]} for c in clusters]}, indent=2))
+            elif verb == "status":
+                print(json.dumps({"flag": propose.flag(ctx.state), "gate": propose.gate(db, ctx.state) if db.execute("SELECT 1 FROM sqlite_master WHERE name='t3_night'").fetchone() else None,
+                                  "nights": db.execute("SELECT day, completed, stop, tokens, clusters, proposed FROM t3_night ORDER BY day DESC LIMIT 7").fetchall()
+                                  if db.execute("SELECT 1 FROM sqlite_master WHERE name='t3_night'").fetchone() else []}, indent=2))
+            elif verb == "list":
+                project = args.project or project_name(cwd, ctx.state)
+                found = propose.rows(db, project, ok)
+                for r in found:
+                    print(f"{r['id']} | {r['claim']} | from {', '.join(json.loads(r['premises']))} | by {r['producer']}, {r['made_at'][:10]}")
+                print(f"{len(found)} open proposal(s) in {project}" + ("; `memrove proposals show <id>` before you answer" if found else ""))
+            else:
+                raise ValueError("usage: proposals [list] | show ID | accept ID --why W | reject ID --why W | candidates | status | on --user --quote Q | off")
+    return 0
+
+
+def cmd_topic(args, ctx):
+    import memrove_v3_topics as T
+    rest = args.rest
+    if rest[:1] == ["backfill"]:
+        if args.dry_run:  # read-only: nothing is created, nothing is asked
+            from types import SimpleNamespace
+            return emit(T.backfill(SimpleNamespace(store=ctx.store()), ctx.vault, ctx.state, dry_run=True, limit=args.limit, project=args.project), ensure_ascii=False)
+        return emit(T.backfill(ctx.engine(), ctx.vault, ctx.state, limit=args.limit, project=args.project, max_calls=args.max_calls, reseed=args.reseed), ensure_ascii=False)
+    if rest[:1] == ["undo-model"]:
+        if args.dry_run:  # counts only: the store opens read-only
+            with ctx.store()._connect() as db:
+                return emit(T.undo_model(db, args.via, dry_run=True, origin=args.origin))
+        with ctx.engine().store._connect() as db:
+            return emit(T.undo_model(db, args.via, origin=args.origin))
+    if rest[:1] in (["merge"], ["revert"]):
+        if len(rest) != (3 if rest[0] == "merge" else 2):
+            raise ValueError("usage: topic merge FROM INTO | topic revert MERGE_ID (topic ids, as in t12 or 12)")
+        with ctx.engine().store._connect() as db:
+            ids = [int(x.lstrip("t")) for x in rest[1:]]
+            return emit({"merge": T.merge(db, *ids)} if rest[0] == "merge" else {"reverted": T.revert(db, ids[0]) or ids[0]})
+    if args.list:
+        print(T.listing(ctx.store(), args.project, args.budget))
+        return 0
+    if not rest:
+        raise ValueError("topic needs a query, --list, backfill, merge or revert")
+    print(T.walk(ctx.store(), ctx.state, " ".join(rest), args.project or project_name(Path(args.cwd).expanduser().resolve(), ctx.state), args.budget))
+    return 0
+
+
+def cmd_why(args, ctx):
+    import memrove_v3_topics as T
+    print(T.why(ctx.store(), ctx.state, args.id, args.budget, raw=args.raw_chars if args.raw else 0, ok=getattr(args, "visible", None)))
+    return 0
+
+
+def cmd_census(args, ctx):
+    import sqlite3
+    import memrove_v3_census as census
+    with sqlite3.connect(f"file:{Path(ctx.state) / 'memory.sqlite3'}?mode=ro", uri=True, timeout=30) as db:
+        res = census.census(ctx.state, db, reach=not args.no_reach)
+    if args.out:
+        Path(args.out).write_text(json.dumps(res, ensure_ascii=False, indent=1))
+    for name, (n, total) in res["counts"].items():
+        bad = res["failing"][name]
+        print(f"{name}: {n} of {total}" + (f" ({100 * n / total:.1f}%)" if total else "") + (f"; failing {len(bad)}: {' '.join(bad[:args.limit])}" + (" ..." if len(bad) > args.limit else "") if bad else ""))
+    print(json.dumps(res["notes"], ensure_ascii=False))
+    return 0
+
+
+def cmd_provenance(args, ctx):
+    import sqlite3
+    import time
+    import memrove_v3_census as census
+    path = Path(ctx.state) / "memory.sqlite3"
+    if args.undo:
+        with sqlite3.connect(path, timeout=30) as db:
+            rep = {}
+            return emit({"undone": census.undo(db, args.undo, rep), "torn_lines_skipped": rep["torn"]})
+    with sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=30) as db:
+        plan = census.plan(ctx.state, db)
+    out = census.summary(plan, args.sample)
+    if args.out:
+        Path(args.out).write_text(json.dumps(plan, ensure_ascii=False, indent=1, default=list))
+    if args.apply:
+        journal = args.journal or str(Path(ctx.state) / f"provenance-{time.strftime('%Y%m%d-%H%M%S')}.jsonl")
+        rep = {}
+        with sqlite3.connect(path, timeout=30) as db:
+            out.update(written=census.apply(db, plan, journal, rep), journal=journal)
+        out["stale_text_refused"] = len(rep["stale"])
+    else:   # dry: the sample is shown with both texts, so the owner can judge the matches before --apply
+        import memrove_v3_topics as T
+        sample, recs = out.pop("sample"), {}
+        with sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=30) as db:
+            for rid in sample:
+                recs[rid] = json.loads(db.execute("SELECT payload FROM records WHERE id=?", (rid,)).fetchone()[0])
+        msgs = T.resolve_msgs(ctx.state, [plan["set"][r]["content_msg"] for r in sample])
+        out["sample"] = [{"id": r, "how": plan["proposals"][r][1], "record": recs[r].get("text"), "message": (msgs.get(plan["set"][r]["content_msg"]) or {}).get("text")} for r in sample]
+    return emit(out, ensure_ascii=False)
 
 
 def cmd_rules(args, ctx):
@@ -716,8 +1200,8 @@ def cmd_rule_scope(args, ctx):
     if len(ids) != 1 or not scope:
         print(f"{'no record' if not ids else 'ambiguous prefix'} for {args.id!r}" if scope else "scope is empty", file=sys.stderr)
         return 2
-    update_record(ctx.engine(), ids[0], {"rule_scope": scope})
-    print(f"{ids[0]} -> {scope}")
+    update_record(ctx.engine(), ids[0], {"rule_scope": scope, **({"rule_audience": args.audience} if args.audience else {})})
+    print(f"{ids[0]} -> {scope}" + (f" (audience {args.audience})" if args.audience else ""))
     return 0
 
 
@@ -747,6 +1231,8 @@ def cmd_trigger(args, ctx):
 def cmd_card(args, ctx):
     import memrove_v3_card as card
     from datetime import date
+    if args.repair_dates:
+        return emit(card.repair_dates(ctx.engine()))
     cwd = Path(args.cwd).expanduser().resolve()
     sid = args.session or current_session(cwd)
     if not sid:
@@ -764,12 +1250,13 @@ def cmd_card(args, ctx):
 
 def cmd_settle(args, ctx):
     import memrove_v3_suspense as suspense
-    modes = [m for m, on in (("replaces", args.replaces), ("rests_on", args.rests_on), ("unrelated", args.unrelated), ("undo", args.undo)) if on]
+    modes = [m for m, on in (("replaces", args.replaces), ("rests_on", args.rests_on), ("refines", args.refines), ("contradicts", args.contradicts),
+                             ("unrelated", args.unrelated), ("unlink", args.unlink), ("undo", args.undo), ("keep", args.keep), ("retire", args.retire)) if on]
     if len(modes) != 1:
-        raise ValueError("pass exactly one of --replaces, --rests-on, --unrelated, --undo")
-    if modes[0] == "rests_on" and not (args.why_link or "").strip():
-        raise ValueError("--rests-on needs --why-link")
-    print(suspense.settle(ctx.engine(), args.new, args.neighbour, modes[0], " ".join((args.why_link or "").split())))
+        raise ValueError("pass exactly one of --replaces, --rests-on, --refines, --contradicts, --unrelated, --unlink, --undo, --keep, --retire")
+    if (modes[0] in suspense.TYPED or modes[0] == "keep") and not (args.why_link or "").strip():
+        raise ValueError(f"--{modes[0].replace('_', '-')} needs --why-link")
+    print(suspense.settle(ctx.engine(), args.new, args.neighbour, modes[0], " ".join((args.why_link or "").split()), current_session(Path.cwd())))
     return 0
 
 
@@ -788,8 +1275,19 @@ HANDLERS = {"init": cmd_init, "sync": cmd_sync, "wake": cmd_chat, "zoom": cmd_ch
             "rebrief": cmd_rebrief, "incidents-backfill": cmd_incidents_backfill, "doc": cmd_doc, "brief": cmd_brief, "grab": cmd_grab, "project": cmd_project, "graph": cmd_graph,
             "wiki": cmd_wiki, "backup": cmd_backup, "restore": cmd_restore, "preferences": cmd_preferences,
             "recall-stats": cmd_recall_stats, "doctor": cmd_doctor, "companion-compact": cmd_compact,
-            "backfill": cmd_backfill, "import-sessions": cmd_import_sessions, "import-chats": cmd_import_chats, "search": cmd_search, "reflect": cmd_reflect, "show": cmd_show, "bridge": cmd_bridge,
-            "remember": cmd_remember, "settle": cmd_settle, "rules": cmd_rules, "rule-scope": cmd_rule_scope, "trigger": cmd_trigger, "card": cmd_card, "pack": cmd_pack}
+            "backfill": cmd_backfill, "import-sessions": cmd_import_sessions, "import-chats": cmd_import_chats, "search": cmd_search, "subject": cmd_subject, "reflect": cmd_reflect, "proposals": cmd_proposals, "show": cmd_show, "trace": cmd_trace, "bridge": cmd_bridge,
+            "remember": cmd_remember, "reason": cmd_reason, "infer": cmd_infer, "connect": cmd_connect, "topic": cmd_topic, "why": cmd_why, "census": cmd_census, "provenance": cmd_provenance, "settle": cmd_settle, "link": cmd_settle, "rules": cmd_rules, "rule-scope": cmd_rule_scope, "trigger": cmd_trigger, "card": cmd_card, "pack": cmd_pack}
+
+
+
+
+def cmd_dashboard(args, ctx):
+    import memrove_v3_dashboard as dashboard
+    return dashboard.serve(ctx.state, ctx.core, args.port, not args.no_open)
+
+
+HANDLERS["dashboard"] = cmd_dashboard
+HANDLERS["delete"] = cmd_delete
 
 
 def resolve_paths(args):
@@ -805,7 +1303,24 @@ def resolve_paths(args):
 
 # Commands a reader below local (opencode, Gemini, a script) may run: chat memory (Claude Code transcripts, external_ok), writes, and the
 # record commands that filter by egress. Every other command prints records or write-ups unfiltered, so it is refused (allow-list).
-READER_SAFE = {"init", "sync", "wake", "zoom", "date", "chatlog", "remember", "card", "search", "show", "rules"}
+# `reflect` is in the list: the pass sends the model only what the paid tier may see (evaluator.visible), writes only to the local store, and prints counts to a restricted reader.
+READER_SAFE = {"init", "sync", "wake", "zoom", "date", "chatlog", "remember", "infer", "connect", "reason", "card", "search", "show", "rules", "reflect", "proposals"}
+
+
+def _prints_stored(args):
+    """Does this command print stored text (chat messages, record bodies, doc sections) to its reader? Not `rules` (standing rules bind), not
+    `search --json` (bare JSON), `pack` (replays the push blocks, rules included), not `chatlog prepare|apply` (JSON a transport parses), not the status/JSON-of-ids commands."""
+    c = args.command
+    if c == "search" and args.json:   # structural JSON (design: "--json output is not framed"): consumers parse it
+        return False
+    if c == "graph":   # neighbors, hub and related print record text; link, concept, run, backfill and undo print status
+        return args.rest[:1] in (["neighbors"], ["hub"], ["related"])
+    if c == "topic":   # a query or --list print dated positions and evidence text; backfill, merge, revert and undo-model print JSON
+        return args.rest[:1] not in (["backfill"], ["undo-model"], ["merge"], ["revert"])
+    if c == "subject":   # a query prints session lines; the --keys/--build/--cards/--merges/--nodes forms print JSON
+        return not (args.keys or args.build or args.cards or args.nodes or args.merges)
+    return (c in ("wake", "zoom", "search", "show", "doc", "brief", "project", "why", "reason") or (c == "trace" and not args.sync)
+            or (c == "chatlog" and args.action == "search") or (c == "trigger" and args.list) or (c == "wiki" and args.action == "evidence"))
 
 
 def main(argv=None):
@@ -813,6 +1328,7 @@ def main(argv=None):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8")
     args = parser().parse_args(argv)
+    paths = None
     try:
         from memrove_v3_trust import reader_tier
         paths, tier = resolve_paths(args), reader_tier()
@@ -821,9 +1337,24 @@ def main(argv=None):
                 raise PermissionError(f"`memrove {args.command}` prints records unfiltered; this reader is tier {tier} (not Claude Code, Codex or a terminal). "
                                       "The owner can set MEMROVE_READER=local for a harness that may see every record.")
             args.visible = _record_check(paths[1], tier)
-        return HANDLERS[args.command](args, Context(*paths))
+        if sys.stdout.isatty() or not _prints_stored(args):   # a terminal stays plain; a pipe (Claude Code runs commands through one) gets the frame
+            return HANDLERS[args.command](args, Context(*paths))
+        from memrove_v3_frame import frame   # imported before the command runs: a broken import must not hide the command's own error
+        buffered = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buffered):
+                code = HANDLERS[args.command](args, Context(*paths))
+        except BaseException:   # stdout printed before the error can hold stored text: framed too; the error itself goes to stderr unchanged
+            text = buffered.getvalue()
+            sys.stdout.write(frame(text.rstrip("\n")) + "\n" if text.strip() else text)
+            raise
+        text = buffered.getvalue()
+        sys.stdout.write(frame(text.rstrip("\n")) + "\n" if text.strip() else text)   # whatever the exit code: errors go to stderr, stdout is stored text
+        return code
     except Exception as exc:  # no traceback and no input echo: the caller still has its source files
         print(json.dumps({"error": type(exc).__name__, "message": str(exc)}), file=sys.stderr)
+        if args.command == "reflect" and args.apply and paths:   # the nightly job died before or inside the pass: doctor must hear it
+            _reflect_beat(paths[1], exc)
         return 1
 
 

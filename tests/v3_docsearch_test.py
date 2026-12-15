@@ -115,5 +115,44 @@ class DocIndexOrphan(unittest.TestCase):
                 os.environ.pop("MEMROVE_DOC_REPOS") if old is None else os.environ.update(MEMROVE_DOC_REPOS=old)
 
 
+class BriefAcrossRepos(unittest.TestCase):
+    """tools doll T4: a bare project topic, --project as a root, distinctiveness counted in the asking repo."""
+
+    def setUp(self):
+        import memrove_v3_docsearch as ds
+        self.ds = ds
+        self.t = tempfile.TemporaryDirectory()
+        self.addCleanup(self.t.cleanup)
+        root = Path(self.t.name).resolve()
+        self.alpha, self.beta = root / "alpha", root / "beta"
+        for repo in (self.alpha, self.beta):
+            (repo / "docs/state").mkdir(parents=True)
+        (self.alpha / "docs/state/2026-11-20-alpha-notes.md").write_text("# Alpha notes\n\nthe alpha repo\n")
+        (self.alpha / "docs/state/2026-11-22-implicit-state.md").write_text("# Implicit state\n\nstate is saved in the state dir\n")
+        for i in range(8):   # `state` is in most sections of alpha (common there), and `implicit` in one
+            (self.alpha / f"docs/state/2026-11-0{i + 1}-s{i}.md").write_text(f"# Part {i}\n\nstate of part {i}\n\n## Detail\n\nstate again\n")
+        for i in range(30):   # a big other repo: `state` is not distinctive globally either way
+            (self.beta / f"docs/state/2026-10-{i + 1:02d}-b{i}.md").write_text("# beta\n\nstate machine notes\n")
+        self.old = os.environ.get("MEMROVE_DOC_REPOS")
+        os.environ["MEMROVE_DOC_REPOS"] = os.pathsep.join([str(self.alpha), str(self.beta)])
+        self.addCleanup(lambda: os.environ.pop("MEMROVE_DOC_REPOS") if self.old is None else os.environ.update(MEMROVE_DOC_REPOS=self.old))
+        self.state = Path(self.t.name) / "state"
+
+    def test_bare_project_topic_lists_that_repos_docs_from_another_cwd(self):
+        out = self.ds.brief(self.state, "alpha", self.beta)
+        self.assertIn("alpha-notes.md", out)
+        self.assertNotIn("/beta/", out)
+        self.assertNotIn("no docs share", out)
+
+    def test_project_names_a_root(self):
+        self.assertEqual(self.ds.root_of("ALPHA"), self.alpha)
+        self.assertIsNone(self.ds.root_of("gamma"))
+        self.assertIn("implicit-state.md", self.ds.brief(self.state, "implicit state", self.ds.root_of("alpha")).split("\n", 2)[2])
+
+    def test_common_word_counts_in_the_repo_that_asks(self):
+        out = self.ds.brief(self.state, "implicit state", self.alpha)
+        self.assertIn("2026-11-22-implicit-state.md", out)
+
+
 if __name__ == "__main__":
     unittest.main()

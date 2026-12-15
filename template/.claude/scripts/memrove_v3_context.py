@@ -10,7 +10,7 @@ from memrove_v3_recall import fold, terms
 
 SECTIONS = (("user", "USER RULES", 25), ("project", "PROJECT", 25), ("decisions", "DECISIONS", 20),
             ("lessons", "LESSONS", 15), ("entities", "ENTITIES", 10), ("related", "RELATED (other projects)", 5))
-DEAD = ("retired", "rejected", "dropped_llm", "deleted_by_user", "source_missing")
+DEAD = kinds.NON_SERVABLE
 
 
 def is_dead(r, now):
@@ -160,7 +160,7 @@ def _retry_locked(sync, fn, budget=120.0):
             pass
 
 
-def remember(sync, kind, text, why=None, project=None, user=False, session=None, source="memrove-cli", supersedes=(), topic=None, check=None, measured=None, valid_from=None, agent=None, close=True, provenance=None, quote=None):
+def remember(sync, kind, text, why=None, project=None, user=False, session=None, source="memrove-cli", supersedes=(), topic=None, check=None, measured=None, valid_from=None, agent=None, close=True, provenance=None, quote=None, rests_on_none=False):
     """Model-written memory: same observe contract (validate, commit, readback), core kinds allowed. Idempotent on (kind, text)."""
     from memrove_v3_capture import has_secret, key_of
     if kind not in REMEMBER_KINDS:
@@ -196,12 +196,14 @@ def remember(sync, kind, text, why=None, project=None, user=False, session=None,
         payload["check"] = check.strip()
     if measured:
         payload["measured"] = " ".join(measured.split())
+    if rests_on_none:   # the saver said this rests on nothing (--rests-on none): in the first write, so a rebuilt store keeps it
+        payload["rests_on_none"] = True
     if provenance:  # pointers code already verified (memrove_v3_prov.remember_fields)
         payload.update(provenance)
-    if topic:  # the writer's key: the newest decision/rejected per (project, topic) is the head (memrove_v3_heads)
-        from memrove_v3_heads import slug
-        if slug(topic):
-            payload["topic"] = slug(topic)
+    if topic:  # the writer's key: the newest decision/rejected per (project, topic) is the head (memrove_v3_heads); an existing topic's id, name or alias becomes its canonical name
+        import memrove_v3_topics as topics
+        if name := topics.resolve_flag(sync.store, project, topic):
+            payload["topic"] = name  # the sync that indexes the new file makes the attach (topics.sync_front)
     if supersedes:  # the record(s) this one replaces; each must exist (unique id or prefix)
         with sync.store._connect() as db:
             found = []
@@ -225,7 +227,8 @@ def remember(sync, kind, text, why=None, project=None, user=False, session=None,
                 continue
             with sync.store._connect() as db:
                 row = db.execute("SELECT payload FROM records WHERE id=?", (old,)).fetchone()
-            had = json.loads(row[0]).get("superseded_by") or [] if row else []
+            from memrove_v3_graph import as_list  # a stored bare-string superseded_by is one id, not its characters
+            had = as_list(json.loads(row[0]).get("superseded_by")) if row else []
             update_record(sync, old, {"valid_to": today, "superseded_by": list(dict.fromkeys([*had, result["id"]]))})
     try:
         if result.get("status") != "exists":

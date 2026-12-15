@@ -70,6 +70,18 @@ class Imports(unittest.TestCase):
             imports.extract(None, self.home, self.state, link=False)
         self.assertEqual([e["project"] for e in seen], ["fisai"])
 
+    def test_sessions_are_cached_until_imports_db_changes(self):
+        from unittest import mock
+        imports.run(self.state, self.home)
+        first = imports.sessions(self.state)
+        self.assertTrue(first)
+        with mock.patch.object(imports.sqlite3, 'connect', side_effect=AssertionError('the DISTINCT scan must not run again')):
+            self.assertEqual(imports.sessions(self.state), first)   # the live scan costs 0.4-1.3 s per recall hook
+        import sqlite3
+        db = sqlite3.connect(self.state / 'chatlog/imports.db')
+        db.execute("INSERT INTO x(id, session) VALUES ('x-new', 'brand-new-session')"); db.commit(); db.close()
+        self.assertEqual(imports.sessions(self.state), first | {'brand-new-session'})
+
     def test_search_zoom_date(self):
         imports.run(self.state, self.home)
         hit = next(r for r in cs.hits(self.state, "Svelte 5 Vite") if r[0].startswith("x-"))

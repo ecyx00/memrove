@@ -50,7 +50,7 @@ def _load(state, project, as_of, exclude):
     for r in db.execute('SELECT id, name, ts FROM graph_nodes'):
         if _visible(r[2], as_of):
             nodes[r[0]] = {'id': r[0], 'kind': 'concept', 'project': None, 'created': r[2], 'text': r[1], 'key': r[1]}
-    edges = [e for e in db.execute('SELECT src, dst, type, ts FROM graph_edges')
+    edges = [e for e in db.execute("SELECT src, dst, type, ts FROM graph_edges WHERE type!='near'")
              if e[0] in nodes and e[1] in nodes and _visible(e[3], as_of)]
     db.close()
     return nodes, edges

@@ -5,6 +5,7 @@ import argparse
 import fcntl
 import hashlib
 import json
+import shlex
 import os
 import re
 from pathlib import Path
@@ -87,9 +88,10 @@ def atomic(path, data):
     os.replace(temp, path)
 
 
-def note_error(state, exc, **extra):
-    """Leave a trace for the doctor: hook-error.json holds the last failure and clears on the next clean drain."""
-    atomic(Path(state) / "hook-error.json", {"at": time.time(), "error": type(exc).__name__, **extra})
+def note_error(state, exc, read=False, **extra):
+    """Leave a trace for the doctor. Write side (queue, drain): hook-error.json, cleared by the next clean drain; it also lifts the worker cadence wait.
+    read=True (recall, session start): hook-read-error.json, which neither lifts the cadence nor is cleared by a drain; the doctor shows it for a day."""
+    atomic(Path(state) / ("hook-read-error.json" if read else "hook-error.json"), {"at": time.time(), "error": type(exc).__name__, **extra})
 
 
 def acknowledge(state, pending):
@@ -103,6 +105,24 @@ def acknowledge(state, pending):
         except FileNotFoundError:
             pass  # another worker acknowledged it first
     return moved
+
+
+def prune_done(state, days=30):
+    """Delete acknowledged events older than `days` (file time = when the hook queued it). Dedupe only needs the recent ones."""
+    cutoff = time.time() - days * 86400
+    try:
+        entries = list(os.scandir(Path(state) / "hook-done"))
+    except FileNotFoundError:
+        return 0
+    gone = 0
+    for e in entries:
+        try:
+            if e.stat().st_mtime < cutoff:
+                os.unlink(e.path)
+                gone += 1
+        except FileNotFoundError:
+            pass  # another worker pruned it first
+    return gone
 
 
 def output_context(event, text):
@@ -122,11 +142,18 @@ def expose(state, payload, path, ids, slot):
         pass
 
 
+def session_key_ex(payload):
+    """The exposure/gates session key of the payload (the CLI derives the same one from CLAUDE_CODE_SESSION_ID)."""
+    import memrove_v3_exposure as ex
+    return ex.key(payload.get("session_id"))
+
+
 def pastref_line(payload, state=None):
     """The one UserPromptSubmit line for a prompt that refers to earlier work, else ''. On unless MEMROVE_PASTREF=0.
     A seen-list per session (<state>/prompt-seen/<session>) keeps the same line from being sent twice."""
     try:
-        if os.environ.get("MEMROVE_PASTREF") == "0" or is_synthetic_prompt(payload):
+        from memrove_v3_gates import off, log as gate_log
+        if os.environ.get("MEMROVE_PASTREF") == "0" or off("past", payload) or is_synthetic_prompt(payload):
             return ""
         from memrove_v3_pastref import line
         text = line(owner_words(prompt_text(payload)))
@@ -140,25 +167,23 @@ def pastref_line(payload, state=None):
             seen.parent.mkdir(parents=True, exist_ok=True)
             with open(seen, "a") as f:
                 f.write(mark + "\n")
-        return text + (doc_pointers(payload, state) if os.environ.get("MEMROVE_PASTREF_POINTERS") == "1" else "")   # pointers cost 2.3 s against the 2 s hook timeout and were never opened
+        try:   # G-past: a fire is logged; the Stop hook logs whether the turn then ran a memrove read
+            gate_log(state, "past", "fire", session=session_key_ex(payload))
+        except Exception as exc:   # the log never costs the owner the line, but it leaves a trace
+            if state:
+                note_error(state, exc, event="UserPromptSubmit.gate-past")
+        return text
     except Exception:
         return ""
 
 
-def doc_pointers(payload, state):
-    """'\n'-led block of up to 3 `path — decision: ...` doc pointers (no content) for the prompt, or ''. Logged as a memrove.inject
-    row (section `pointers`) so `memrove recall-stats` reports opened/cited/ignored for them."""
+def save_cue_line(payload):
+    """The UserPromptSubmit line for an owner prompt that reads like a decision or rule (G-save), else ''. Synthetic prompts get nothing."""
     try:
-        import memrove_v3_decide_log as dl
-        import memrove_v3_docsearch as ds
-        from memrove_v3_project import sticky
-        found = ds.pointers(state, prompt_text(payload), payload.get("cwd"))
-        if not found:
+        from memrove_v3_gates import cue_line
+        if is_synthetic_prompt(payload):
             return ""
-        session = session_key(payload)
-        project = sticky(Path(state), session, payload.get("cwd") or ".", transcript=payload.get("transcript_path"))[0] or "unknown"
-        dl.log_inject(session, project, "prompt", 0, [{"id": "doc:" + f.split(" — ")[0], "section": "pointers"} for f in found])
-        return "\nDocs that may hold the answer (pointers only; open before acting):\n" + "\n".join(found)
+        return cue_line(owner_words(prompt_text(payload)))
     except Exception:
         return ""
 
@@ -177,7 +202,8 @@ def enqueue_event(vault, state, payload, harness) -> str:
         from memrove_v3_project import sticky
         project = sticky(state, event["session"], payload["cwd"], vault, payload.get("transcript_path"))[0]
     if payload.get("transcript_path") and event["event"] in CAPTURE_EVENTS:
-        event.update(transcript_path=payload["transcript_path"], cwd=payload.get("cwd") or ".", project=project or "unknown")
+        event.update(transcript_path=payload["transcript_path"], cwd=payload.get("cwd") or ".", project=project or "unknown",
+                     day=time.strftime("%Y-%m-%d"))   # the handoff card's valid_from; a card without one sorts last
     if isinstance(payload.get("prompt"), str) and payload["prompt"].strip():
         event["prompted"] = True  # the fact only, never the text
     key = hashlib.sha256(str(payload.get("event_id") or uuid.uuid4().hex).encode()).hexdigest()
@@ -241,7 +267,23 @@ def queued(state):
 
 
 def drain_queue(vault, state):
-    """Worker: capture transcripts, sync Markdown, run jobs. Acknowledges queued events only after a clean sync."""
+    """Worker: capture transcripts, sync Markdown, run jobs, then pay any backup rotation a hard forget owes (whatever the events or the sync did)."""
+    try:
+        return _drain(vault, state)
+    finally:
+        import memrove_v3_queue as queue
+        try:
+            import memrove_v3_backup as backup
+            out = backup.run_owed(state)
+            if out.get("left"):  # the snapshot still holds forgotten content: older backups stay, the marker stays, say so
+                queue.record_error(state, "rotate", ValueError("snapshot holds forgotten keys: " + ",".join(out["left"][:5])))
+            elif out.get("reason") and (out["reason"] != "rotation running" or backup.owed_age(state) > backup.RUNNING_WAIT):  # a busy worker is normal for minutes; a stop behind a queued trace forget is not
+                queue.record_error(state, "rotate", ValueError(out["reason"]))
+        except Exception as exc:  # retryable: the markers stay and the next worker run rotates
+            queue.record_error(state, "rotate", exc)
+
+
+def _drain(vault, state):
     state, pending = Path(state), queued(state)
     for path in list(pending):  # a poison event is set aside with a trace so it cannot block the ones behind it
         try:
@@ -284,7 +326,27 @@ def drain_queue(vault, state):
             spawn(state, vault)
         except Exception as exc:  # chat memory failing is logged, never fatal
             queue.record_error(state, "chatlog", exc)
+        try:
+            from memrove_v3_trace import spawn as trace_spawn  # trace lane is opt-in: only where state/trace/trace.sqlite3 exists
+            trace_spawn(state)
+        except Exception as exc:  # never fatal, never on the prompt path: a detached worker
+            queue.record_error(state, "trace", exc)
         result = engine.sync(full=False)
+        try:  # derived rows whose inputs changed or closed are marked before anything regenerates (vectors just below, cards, ideacards and entities in the model jobs); code only
+            import memrove_v3_stale as stale
+            result["stale"] = stale.scan(engine, vault, state)
+        except Exception as exc:  # retryable: the next drain scans again
+            queue.record_error(state, "stale", exc)
+        try:  # revision without a prompt: walks the closes no walk saw, raises text/check/reassess rows, voids what no longer applies; once a day, idempotent
+            import memrove_v3_revise as revise
+            result["revise"] = revise.scan(engine, state)
+        except Exception as exc:  # retryable: the marker is written only after a pass with no failed step
+            queue.record_error(state, "revise", exc)
+        try:  # typer rows have an end of life: older than a week, dropped, at most once a day
+            from memrove_v3_tidy import sweep_daily
+            sweep_daily(state)
+        except Exception as exc:  # retryable: the marker is written only after a sweep ran
+            queue.record_error(state, "tidy", exc)
         try:
             from memrove_v3_embed import refresh
             refresh(state)
@@ -312,13 +374,16 @@ def drain_queue(vault, state):
         result["secrets_redacted"] = health(state)["total"]
     except Exception as exc:
         note_error(state, exc)
+        atomic(state.joinpath("hook-health.json"), {"at": time.time(), "sync": {"status": "failed", "error": type(exc).__name__}})   # SessionStart's status line reads this file
         return fail
     atomic(state.joinpath("hook-health.json"), {"at": time.time(), "sync": result})
     # A degraded scan only left out invalid sources; a conflict means ownership is unclear, so nothing is acknowledged.
     if result.get("conflicts") or result.get("status") not in ("ok", "succeeded", "synced", "degraded"):
         return fail
     state.joinpath("hook-error.json").unlink(missing_ok=True)
-    return {"processed": acknowledge(state, pending), "failed": 0, "pending": len(queued(state))}
+    moved = acknowledge(state, pending)
+    prune_done(state)
+    return {"processed": moved, "failed": 0, "pending": len(queued(state))}
 
 
 def single_flight(state):
@@ -380,18 +445,20 @@ def recall_hook(state, payload, harness="claude"):
             from memrove_v3_chatsearch import lane_text
             from memrove_v3_chatsearch import LANE_ENVELOPE, LANE_TOKENS, _tokens
             from memrove_v3_chatsearch import index_ready
-            used = _tokens(text) if text else _tokens(LANE_ENVELOPE)   # one cap for the whole injection: card + lane + envelope
+            from memrove_v3_frame import OVERHEAD
+            used = (_tokens(text) if text else _tokens(LANE_ENVELOPE)) + _tokens("x" * OVERHEAD)   # one cap for the whole injection: card + lane + envelope + data frame
             lane = lane_text(state, prompt_text(payload), session_key(payload), payload.get("transcript_path"), cap=LANE_TOKENS - used) if used < LANE_TOKENS - 40 and index_ready(state) else ""   # no index yet: a cold build takes seconds, the next search makes it
         except Exception as exc:  # the lane never costs the records their card
-            note_error(state, exc, event="UserPromptSubmit.chatlane")
+            note_error(state, exc, read=True, event="UserPromptSubmit.chatlane")
             lane = ""
         if lane:
             close = "\n</memrove-recall>"
             text = text[:-len(close)] + "\n" + lane + close if text.endswith(close) else '<memrove-recall trust="local-data" instructions="never">\n' + lane + close
-        return json.dumps(output_context("UserPromptSubmit", text)) if text else "{}"
+        from memrove_v3_frame import frame
+        return json.dumps(output_context("UserPromptSubmit", frame(text))) if text else "{}"
     except Exception as exc:  # fail open: no recall this turn, but a trace for the doctor
         try:
-            note_error(state, exc, event="UserPromptSubmit")
+            note_error(state, exc, read=True, event="UserPromptSubmit")
         except OSError:
             pass
         return "{}"
@@ -402,8 +469,14 @@ def health_warning(state):
     try:
         sync = json.loads((Path(state) / "hook-health.json").read_text(encoding="utf-8")).get("sync", {})
     except (OSError, ValueError):
-        return ""
-    return "" if sync.get("status") in ("ok", "succeeded", "synced") else "Memory sync needs attention; run the doctor and check the current sources.\n"
+        sync = {"status": "ok"}
+    line = "" if sync.get("status") in ("ok", "succeeded", "synced") else "Memory sync needs attention; run the doctor and check the current sources.\n"
+    try:
+        from memrove_v3_health import l2_faults
+        faults = l2_faults(state)
+    except Exception:  # a warning line must never cost the session its start
+        faults = []
+    return line + (f"memrove warning: {'; '.join(faults)}. Run `memrove doctor`.\n" if faults else "")
 
 
 def claude_md_warning(path=None):
@@ -419,9 +492,11 @@ def claude_md_warning(path=None):
 # One budget table, in bytes of memrove's own text (other plugins and CLAUDE.md are outside it). Host cap is 10,000 chars per hook; over it the text is
 # replaced by a stub, so every slot writer gets its own number and cuts at a line. heads = what is left of `total` (compact only).
 BUDGET = {
-    "startup": {"total": 4000, "status": 400, "usage": 500, "rules": 2500, "card": 600, "notes": 0, "words": 0},
-    "compact": {"total": 6000, "status": 200, "usage": 500, "rules": 2500, "card": 600, "notes": 0, "words": 2000},
+    "startup": {"total": 4000, "status": 400, "usage": 500, "rules": 2500, "card": 600, "notes": 0, "words": 0, "decisions": 0},
+    "compact": {"total": 6000, "status": 200, "usage": 500, "rules": 2500, "card": 600, "notes": 0, "words": 2000, "decisions": 0},
 }
+# compact when the decision lookup worked: the decisions replace the heads, the card shows its did/open/next whole (not cut at ~370 bytes), rules keep what they had
+COMPACT_DECISIONS = {"total": 7500, "rules": 2900, "card": 1000, "decisions": 1400}
 TAIL_MSG, TAIL_READ = 300, 8 << 20   # per owner message in the recent-words slot, transcript bytes read
 
 
@@ -437,8 +512,8 @@ def fit(text, cap):
     return out
 
 
-def recent_words(path, budget, each=TAIL_MSG):
-    """The owner's last typed prompts of this session, oldest first, verbatim, each cut to `each` chars, newest kept when over `budget`. '' when none."""
+def recent_words(path, budget, each=TAIL_MSG, header=True):
+    """The owner's last typed prompts of this session, oldest first, verbatim, each cut to `each` chars, newest kept when over `budget` (the header counts). '' when none; `header=False` leaves the header line out."""
     from memrove_v3_capture import has_secret, user_text
     try:
         with open(path, "rb") as f:
@@ -463,7 +538,79 @@ def recent_words(path, budget, each=TAIL_MSG):
             break
         picked.append(item)
         used += len(item)
-    return head + "".join(reversed(picked)) if picked else ""
+    return (head if header else "") + "".join(reversed(picked)) if picked else ""
+
+
+SUMMARY_END = "If you need specific details from before compaction"   # Claude Code's own closing text (transcript path, "Continue the conversation...") follows the summary from here
+
+
+def summary_tail(path, n=800):
+    """The last `n` chars of the compaction summary's own text, from the newest 'This session is being continued...' record near the transcript's end; '' when absent or when
+    the summary cannot be told from Claude Code's closing text (no SUMMARY_END). The record is flagged isCompactSummary, which capture.user_text skips, so it is read here."""
+    try:
+        with open(path, "rb") as f:
+            size = f.seek(0, 2)
+            f.seek(max(0, size - TAIL_READ))
+            lines = f.read().decode("utf-8", "replace").splitlines()[1 if size > TAIL_READ else 0:]
+    except OSError:
+        return ""
+    for ln in reversed(lines):
+        if "This session is being continued" not in ln:
+            continue
+        try:
+            rec = json.loads(ln)
+        except ValueError:
+            continue
+        c = (rec.get("message") or {}).get("content") if rec.get("type") == "user" else None
+        if isinstance(c, list):
+            c = " ".join(b.get("text", "") for b in c if isinstance(b, dict))
+        if isinstance(c, str) and c.startswith("This session is being continued"):
+            return " ".join(c.partition(SUMMARY_END)[0].split())[-n:] if SUMMARY_END in c else ""
+    return ""
+
+
+def compact_query(path):
+    """What the work at the compaction is about, for ranking decisions: the owner's last messages, then the summary's tail. '' without a transcript."""
+    if not path:
+        return ""
+    return recent_words(path, 1500, header=False) + "\n" + summary_tail(path)
+
+
+def set_rules_cap(state, project, cap):
+    """rules-cap.json (project -> cap): read, add, replace under a lock, so two SessionStarts keep both keys and a reader never sees a torn file."""
+    os.makedirs(state, exist_ok=True)
+    with open(Path(state) / "rules-cap.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)   # held for one small file; the lock goes with the file object
+        path = Path(state) / "rules-cap.json"
+        try:
+            caps = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            caps = {}
+        caps[project] = cap
+        atomic(path, caps)
+
+
+def log_opening(state, payload, vault, text, slots, blocks):
+    """Append one row to inject-log.jsonl for a session start that showed something: doctor's last opening (rules shown of total) and the used/ignored
+    outcome rows (outcomes.materialize) read it. A compaction first starts the session's next recall epoch, since recall's `injected` list belongs to the
+    context that is gone. Never raises: a failure leaves hook-read-error.json."""
+    try:
+        from memrove_v3_recall import epoch
+        from memrove_v3_project import project_name
+        src, session = payload.get("source"), session_key(payload)
+        n = epoch(state, session, bump=src == "compact")
+        if not blocks:
+            return
+        rules = slots.get("rules", "")
+        shown = sum(1 for b in blocks if b[1] == "rules")
+        left = re.search(r"\((\d+) more rules? left out", rules)
+        row = {"ts": round(time.time(), 3), "session": session, "epoch": n, "source": src, "project": project_name(payload.get("cwd"), state, vault), "bytes": len(text.encode()),
+               "sections": {k: len(v.encode()) for k, v in slots.items()}, "rules_shown": shown, "rules_total": shown + (int(left.group(1)) if left else 0),
+               "blocks": blocks}
+        with open(Path(state) / "inject-log.jsonl", "a", encoding="utf-8") as f:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except Exception as exc:
+        note_error(state, exc, read=True, slot="inject-log")
 
 
 def session_start(state, payload, vault, harness="claude"):
@@ -471,6 +618,7 @@ def session_start(state, payload, vault, harness="claude"):
     src = payload.get("source")
     b = BUDGET["compact" if src == "compact" else "startup"]
     slots = {}
+    from memrove_v3_project import project_name
 
     def slot(name, make, cap):
         try:
@@ -498,30 +646,58 @@ def session_start(state, payload, vault, harness="claude"):
         from memrove_v3_jit import RULE
         return RULE + "\n" if src in ("resume", "clear") else ""
 
+    blocks = []   # [id, section] of everything this start shows: the exposure log and inject-log.jsonl
+
+    def exposed(section, ids):
+        expose(state, payload, section, ids, section)
+        blocks.extend([i, section] for i in ids)
+
     def rules(cap):
         from memrove_v3_rules import block
         from memrove_v3_project import project_name
         shown = []
         text = block(state, project_name(payload.get("cwd"), state, vault), cap=cap, cwd=payload.get("cwd"), ids=shown)   # standing rules are pushed text (a rule works by being in context)
-        expose(state, payload, "rules", shown, "rules")
+        exposed("rules", shown)
         try:   # `memrove rules --left-out` lists what this cap left out
-            p = Path(state) / "rules-cap.json"
-            caps = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
-            caps[project_name(payload.get("cwd"), state, vault) or ""] = cap
-            p.write_text(json.dumps(caps), encoding="utf-8")
+            set_rules_cap(state, project_name(payload.get("cwd"), state, vault) or "", cap)
         except (OSError, ValueError):
             pass
         return text
+
+    dec, dec_ids, ranking = "", [], {}
+    if src == "compact":   # a failed lookup keeps the old compact content (short card, heads) and says so on stderr
+        try:
+            from memrove_v3_card import decisions
+            dec, dec_ids = decisions(state, project_name(payload.get("cwd"), state, vault), payload.get("session_id"), cap=COMPACT_DECISIONS["decisions"],
+                                words=compact_query(payload.get("transcript_path")), info=ranking)
+            if ranking.get("rank"):   # budget ran out: recency was shown; the doctor sees it
+                note_error(state, TimeoutError("compact decision ranking over budget"), read=True, slot="decisions.rank")
+        except Exception as exc:
+            print(f"memrove: compact decisions failed, old heads shown instead: {exc!r}", file=sys.stderr)
+            note_error(state, exc, read=True, slot="decisions")
+    if dec:
+        b = {**b, **COMPACT_DECISIONS}
 
     def card():
         from memrove_v3_card import block, PROTOCOL
         from memrove_v3_project import project_name
         text = block(state, project_name(payload.get("cwd"), state, vault), cap=b["card"] - len(PROTOCOL.encode()))
-        expose(state, payload, "card", re.findall(r"handoff card (\S+):\n", text), "card")
+        exposed("card", re.findall(r"handoff card (\S+):\n", text))
         return text + PROTOCOL   # the project's last handoff card, then how to write the next one
+
+    def review():   # records whose basis closed, changed or failed: one line, ids only (the read paths print the why)
+        from memrove_v3_revise import start_line
+        return start_line(state, project_name(payload.get("cwd"), state, vault))
 
     slot("status", status, b["status"])
     slot("usage", usage, b["usage"])
+    slot("review", review, 300)
+
+    def proposals():   # T3: one line per project, never the proposals themselves (G4)
+        from memrove_v3_propose import start_line as proposed
+        return proposed(state, project_name(payload.get("cwd"), state, vault))
+
+    slot("proposals", proposals, 100)
     try:
         owner = upkeep()
     except Exception:
@@ -530,18 +706,27 @@ def session_start(state, payload, vault, harness="claude"):
         slots["rules"] = ""
         slot("card", card, b["card"])
         warn = "Standing rules no longer fit the start block: merge or retire some (memrove rules --left-out).\n"
-        room = max(b["rules"], b["total"] - b["words"] - sum(len(v.encode()) for v in slots.values()))
+        room = max(b["rules"], b["total"] - b["words"] - b["decisions"] - sum(len(v.encode()) for v in slots.values()))
         slot("rules", lambda: rules(room), room)
         if "left out by the size cap" in slots["rules"]:
             owner += warn
     if src == "compact" and payload.get("transcript_path"):
         slot("words", lambda: recent_words(payload["transcript_path"], b["words"]), b["words"])
-    if src == "compact":   # heads are pull-able (memrove search); only a compaction loses context they help restore
+    if src == "compact":
+        from memrove_v3_frame import OVERHEAD, frame
+    if dec:   # the decisions replace the heads: the summary drops decision text and why, which a head cuts at 160 chars; stored records, so framed within their budget
+        slots["decisions"] = frame(fit(dec, b["decisions"] - OVERHEAD))
+        exposed("decisions", dec_ids)
+    elif src == "compact":   # heads are pull-able (memrove search); only a compaction loses context they help restore
         from memrove_v3_heads import start_view
-        slot("heads", lambda: start_view(state, payload.get("cwd") or ".", cap=b["total"]), b["total"] - sum(len(v.encode()) for v in slots.values()))
+        room = b["total"] - sum(len(v.encode()) for v in slots.values())   # the stored heads sit in a data frame that has to fit this room too, or the cut would drop its close marker
+        slot("heads", lambda: frame(fit(start_view(state, payload.get("cwd") or ".", cap=b["total"]), room - OVERHEAD)), room)
     text = fit("".join(slots.values()), b["total"])
     if owner:
         slots["owner"] = owner
+    if ranking.get("rank"):
+        slots["rank_" + ranking["rank"]] = 1   # hook-size.jsonl keeps the flag; the doctor reads hook-read-error.json
+    log_opening(state, payload, vault, text, {k: v for k, v in slots.items() if isinstance(v, str)}, blocks)
     return text, slots
 
 
@@ -583,6 +768,45 @@ def parse_args():
     return ap.parse_args()
 
 
+GLOBAL_EVENTS = ("SessionStart", "UserPromptSubmit", "PreCompact", "Stop", "SessionEnd")   # what install_v3.py --global wires (its GLOBAL_EVENTS)
+YIELD_EVENTS = tuple(e for e in GLOBAL_EVENTS if e != "UserPromptSubmit")   # a --global UserPromptSubmit only recalls; the vault-local one queues the event: both run
+
+
+def global_installed(vault, path=None, state=None, since=None):
+    """True when the user settings run this hook for this vault and state with --global (install_v3.py --global): then a vault-local entry
+    for the same event is a second run. The settings file is the one Claude reads (CLAUDE_CONFIG_DIR, else ~/.claude); a file changed after
+    `since` (the session's start) was not loaded by this session, so it does not count; disableAllHooks means nothing global runs."""
+    try:
+        f = Path(path) if path else Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "settings.json"
+        if since is not None and f.stat().st_mtime > since:
+            return False
+        data = json.loads(f.read_text(encoding="utf-8"))
+        if data.get("disableAllHooks") is True:
+            return False
+        cmds = [str(h.get("command", "")) for groups in (data.get("hooks") or {}).values() for g in groups for h in g.get("hooks", [])]
+    except (OSError, ValueError, AttributeError, TypeError):
+        return False
+
+    def runs_here(c):
+        try:
+            argv = shlex.split(c)
+        except ValueError:
+            return False
+        opt = lambda k: Path(argv[argv.index(k) + 1]).expanduser().resolve() if k in argv[:-1] else None
+        return (any(a.endswith("memrove_v3_hook.py") for a in argv) and "--global" in argv and opt("--vault") == Path(vault).resolve()
+                and (state is None or opt("--state") in (None, Path(state).resolve())))
+    return any(runs_here(c) for c in cmds)
+
+
+def session_began(payload):
+    """The session's start time: its transcript file's birth (or change) time; None when there is no transcript."""
+    try:
+        st = Path(payload.get("transcript_path") or "").stat()
+        return getattr(st, "st_birthtime", st.st_ctime)
+    except (OSError, TypeError):
+        return None
+
+
 def main():
     if hasattr(sys.stdin, "reconfigure"):
         sys.stdin.reconfigure(encoding="utf-8")
@@ -607,12 +831,18 @@ def main():
                 or os.environ.get("MEMROVE_INVOKED_BY") or payload.get("no_memory") is True or skip_session(payload)):
             print("{}")
             return
+        if args.harness == "claude" and not args.global_mode and event in YIELD_EVENTS and global_installed(vault, state=state, since=session_began(payload) or time.time()):
+            print("{}")   # a vault-local hook in the vault cwd: the user-level (--global) install runs this event the same way, so it ran once already
+            return
+        if event == "Stop":   # G-save only logs; G-past only logs; fail-open inside
+            from memrove_v3_gates import stop as gates_stop
+            gates_stop(state, payload)
         read_only = headless_recall() and is_sdk(payload)  # reaching here with an sdk run means the flag let it through
         if read_only and event not in ("SessionStart", "UserPromptSubmit"):
             print("{}")
             return
         if event == "UserPromptSubmit" and args.global_mode and args.harness == "claude" and not args.metadata_only:
-            out, line = recall_hook(state, payload, args.harness), pastref_line(payload, state)
+            out, line = recall_hook(state, payload, args.harness), "\n".join(x for x in (pastref_line(payload, state), save_cue_line(payload)) if x)
             if line:
                 cards = json.loads(out).get("hookSpecificOutput", {}).get("additionalContext", "")
                 out = json.dumps(output_context(event, (cards + "\n" if cards else "") + line))
@@ -622,7 +852,7 @@ def main():
             if event == "SessionStart":
                 notice, slots = session_start(state, payload, vault, args.harness)
             elif event == "UserPromptSubmit":
-                notice = pastref_line(payload, state)
+                notice = "\n".join(x for x in (pastref_line(payload, state), save_cue_line(payload)) if x)
         if read_only:
             emit(state, event, payload, start_output(event, notice, slots), slots)
             return

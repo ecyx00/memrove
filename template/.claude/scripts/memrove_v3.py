@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from datetime import datetime, timezone
 import functools
 import hashlib
 import json
@@ -15,10 +16,12 @@ import unicodedata
 JSON_ARGS = dict(ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 VISIBILITY = ("public", "internal", "private")
 KEEP_REVISIONS = 5  # full snapshots kept per record in `events`; older ones shrink to a stub
-HIDDEN_STATUS = ("untrusted", "dropped_llm", "deleted_by_user", "source_missing")
 
 
 BUSY_TIMEOUT = 30  # seconds a writer waits for the SQLite write lock; callers that matter retry on top (memrove_v3_context.remember)
+
+STORE_ONLY = ("content_msg", "content_span", "content_sha", "prov_stage", "prov_source", "prov_run")  # written by `memrove provenance --apply`, never by a record's writer
+
 
 class RevisionConflict(ValueError):  # a record id already exists with other content
     pass
@@ -114,6 +117,28 @@ def _prune_events(db, record_id):
         db.execute("UPDATE events SET record=? WHERE sequence=?", (_json(stub), sequence))
 
 
+# nofit: the closed list held no topic for the record; not final (a new topic of its project reopens it, see topics.get_or_create)
+LEDGER_SQL = ("CREATE TABLE {} (record_id TEXT PRIMARY KEY, state TEXT NOT NULL CHECK(state IN ('queued','attached','none','unknown','failed','nofit')), "
+              "tries INTEGER NOT NULL DEFAULT 0, ts TEXT NOT NULL)")
+
+
+def migrate_ledger(db):
+    """A store made before `nofit` has a CHECK without it, and SQLite cannot alter a CHECK: rebuild the table once (copy, drop, rename; one transaction, rechecked under the lock)."""
+    stale = lambda: "'nofit'" not in (db.execute("SELECT sql FROM sqlite_master WHERE name='topic_ledger'").fetchone() or ("'nofit'",))[0]
+    if stale():
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            if stale():  # another process may have rebuilt it while this one waited for the lock
+                db.execute(LEDGER_SQL.format("topic_ledger_new"))
+                db.execute("INSERT INTO topic_ledger_new SELECT record_id, state, tries, ts FROM topic_ledger")
+                db.execute("DROP TABLE topic_ledger")
+                db.execute("ALTER TABLE topic_ledger_new RENAME TO topic_ledger")
+            db.execute("COMMIT")
+        except BaseException:
+            db.execute("ROLLBACK")
+            raise
+
+
 TABLES = (
     "CREATE TABLE IF NOT EXISTS records (id TEXT PRIMARY KEY, payload TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
@@ -128,6 +153,20 @@ TABLES = (
     # hard-forgotten content: ingest and sync skip any record whose id or text hash is listed here, so a re-read source does not bring it back
     "CREATE TABLE IF NOT EXISTS forgotten (hash TEXT PRIMARY KEY, id TEXT, source TEXT, ts TEXT NOT NULL)",
     "CREATE INDEX IF NOT EXISTS records_project_kind ON records (json_extract(payload,'$.project'), json_extract(payload,'$.kind'))",
+    # topic spine (memrove_v3_topics): one row per topic, one current attach per record; positions are a view, never stored. No text in these rows.
+    "CREATE TABLE IF NOT EXISTS topics (id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL, name TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', "
+    "aliases TEXT NOT NULL DEFAULT '[]', parent INTEGER, status TEXT NOT NULL DEFAULT 'candidate' CHECK(status IN ('candidate','active','merged','retired')), "
+    "merged_into INTEGER, rev INTEGER NOT NULL DEFAULT 0, origin TEXT NOT NULL DEFAULT '', ts TEXT NOT NULL, UNIQUE(project, name))",
+    "CREATE TABLE IF NOT EXISTS topic_merge (id INTEGER PRIMARY KEY AUTOINCREMENT, from_id INTEGER NOT NULL, into_id INTEGER NOT NULL, prior TEXT NOT NULL, "
+    "ts TEXT NOT NULL, reverted INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS topic_attach (record_id TEXT PRIMARY KEY, topic_id INTEGER NOT NULL, via TEXT NOT NULL CHECK(via IN ('backfill','j2','cli','sync')), "
+    "status TEXT NOT NULL CHECK(status IN ('candidate','verified')), q_ok INTEGER NOT NULL DEFAULT 0, rev_seen INTEGER NOT NULL DEFAULT 0, merge_id INTEGER, ts TEXT NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS topic_attach_topic ON topic_attach (topic_id)",
+    "CREATE TABLE IF NOT EXISTS topic_attach_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, record_id TEXT NOT NULL, topic_id INTEGER NOT NULL, via TEXT NOT NULL, ts TEXT NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS topic_attach_log_record ON topic_attach_log (record_id)",
+    LEDGER_SQL.format("IF NOT EXISTS topic_ledger"),
+    "CREATE TABLE IF NOT EXISTS session_alias (key TEXT PRIMARY KEY, session TEXT NOT NULL, src TEXT NOT NULL DEFAULT '', ts TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS session_alias_conflict (key TEXT NOT NULL, kept TEXT NOT NULL, offered TEXT NOT NULL, ts TEXT NOT NULL, PRIMARY KEY (key, offered))",
 )
 
 
@@ -178,6 +217,7 @@ class MemoryStore:  # one SQLite file per runtime directory, bound to exactly on
         with self._connect() as db:
             for statement in TABLES:
                 db.execute(statement)
+            migrate_ledger(db)
             try:
                 db.executemany("INSERT OR IGNORE INTO forgotten VALUES (?,?,?,?)", _forgotten_rows(json.loads(self.state_dir.joinpath("forgotten.json").read_text(encoding="utf-8"))))
             except OSError:
@@ -215,6 +255,7 @@ class MemoryStore:  # one SQLite file per runtime directory, bound to exactly on
             db.execute("PRAGMA query_only = ON")
         else:
             db = sqlite3.connect(str(self.database), timeout=BUSY_TIMEOUT)  # a sync can hold the write lock past 10 s
+            db.execute("PRAGMA secure_delete=ON")  # an update or delete zeroes the old cell: an earlier version of a row never lingers in its page (forget)
             try:  # WAL: open readers (hooks, searches) no longer lock out writers; persistent, a no-op once set
                 db.execute("PRAGMA journal_mode=WAL")
             except sqlite3.OperationalError:  # another connection is open; a later call switches it
@@ -272,11 +313,17 @@ class MemoryStore:  # one SQLite file per runtime directory, bound to exactly on
             if is_forgotten(db, rec):
                 return rec
             stored = db.execute("SELECT payload FROM records WHERE id=?", (rec["id"],)).fetchone()
-            if stored and stored[0] != payload:
+            if stored and (stored[0] != payload and _json({k: v for k, v in json.loads(stored[0]).items() if k != "first_seen" and not (k in STORE_ONLY and k not in rec)}) != _json({k: v for k, v in rec.items() if k != "first_seen"})):  # first_seen and the census's pointer fields are the store's own
                 raise RevisionConflict("record id already exists with other content")
             if not stored:
+                rec.setdefault("first_seen", datetime.now(timezone.utc).isoformat(timespec="seconds"))  # write once: set on insert, never updated
+                payload = _json(rec)
                 db.execute("INSERT INTO records VALUES (?,?)", (rec["id"], payload))
                 db.execute("INSERT INTO events (event_type, record_id, revision, record) VALUES ('ingest',?,?,?)",
                            (rec["id"], rec["revision"], payload))
                 _prune_events(db, rec["id"])
+                import memrove_v3_topics
+                memrove_v3_topics.queue_new(db, rec)  # every writer's record waits for a topic
+            elif first := json.loads(stored[0]).get("first_seen"):
+                rec["first_seen"] = first  # write once: a re-ingest returns the stored stamp
         return rec

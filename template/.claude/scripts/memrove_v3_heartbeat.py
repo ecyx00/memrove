@@ -9,7 +9,9 @@ from pathlib import Path
 import time
 
 STALE_S = 24 * 3600
-WRITERS = ("chatlog", "chattree", "j2_records", "grab_process")  # docsearch refresh is lazy (on query), not a background writer
+WRITERS = ("chatlog", "chattree", "j2_records", "grab_process", "reflect")  # docsearch refresh is lazy (on query), not a background writer
+STALE = {"reflect": 48 * 3600}   # the nightly `reflect --apply`: one missed night is not yet a fault
+OPT_IN = ("grab_process", "reflect")   # no heartbeat = never set up, not "never ran"
 
 
 def _path(state, writer):
@@ -100,12 +102,14 @@ def check(state, now=None, create=False):
     for w in WRITERS:
         b = read(state, w)
         if not b:
-            dead = since and w != "grab_process" and now - since > STALE_S and _new_messages(state, since)
+            dead = since and w not in OPT_IN and now - since > STALE_S and _new_messages(state, since)
             out.append({"writer": w, "status": "never ran" if dead else "unseen", "age_h": None, "last_error": None})
             continue
         ref = b.get("last_ok") or b.get("since") or now
         age = now - ref
-        if age <= STALE_S:
+        if w == "reflect" and (b.get("last_error") or {}).get("at", 0) > b.get("last_ok", 0):   # its last run failed: named at once, not after 2 quiet days
+            status = "unhealthy"
+        elif age <= STALE.get(w, STALE_S):
             status = "healthy"
         elif w == "grab_process":  # driven by captured cards, not chat: stale only while its last run failed
             status = "unhealthy" if (b.get("last_error") or {}).get("at", 0) > b.get("last_ok", 0) else "idle"

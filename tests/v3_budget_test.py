@@ -108,7 +108,11 @@ class ErrorDetailTest(unittest.TestCase):
             state.mkdir()
             llm.RUNNER = lambda s, p, v=None: (None, 0.0, 'claude-exit-1: boom detail')
             try:
-                llm.call(state, vault, 'j3', '[]')
+                with mock.patch.dict('os.environ'):   # the runner is fake: the no-LLM gate may open here (it once stayed open only through a leak from another test)
+                    import os
+                    for k in ('MEMROVE_NO_LLM', 'MEMROVE_INVOKED_BY'):
+                        os.environ.pop(k, None)
+                    llm.call(state, vault, 'j3', '[]')
             finally:
                 llm.RUNNER = llm._claude
             err = queue.status(state)['last_error']

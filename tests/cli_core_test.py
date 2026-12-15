@@ -5,6 +5,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+from frame_util import unframe
 import tempfile
 import unittest
 from pathlib import Path
@@ -35,7 +36,7 @@ class CliCoreTest(unittest.TestCase):
     def run_cli(self, *argv, agent=()):
         p = subprocess.run([sys.executable, str(ROOT / "scripts/memrove_v3.py"), "--vault", str(self.t / "v"), "--state", str(self.state), *agent, *argv],
                            capture_output=True, text=True, env=os.environ)
-        return p.returncode, p.stdout, p.stderr
+        return p.returncode, unframe(p.stdout), p.stderr
 
     def payloads(self):
         if not (self.state / "memory.sqlite3").exists():
@@ -87,7 +88,7 @@ class CliCoreTest(unittest.TestCase):
         self.assertTrue(json.loads(out)["dry"])
         self.assertEqual(snap(), before)
 
-    def test_reflect_apply_closes_a_stale_record_and_default_does_not(self):
+    def test_reflect_apply_advises_on_a_stale_record_and_closes_nothing(self):
         import importlib.util
         import io
         from contextlib import redirect_stdout
@@ -113,9 +114,50 @@ class CliCoreTest(unittest.TestCase):
                 self.assertEqual(cli.main(argv + list(extra)), 0)
             return json.loads(o.getvalue())
         closed = lambda: [r.get("valid_to") for r in self.payloads() if r["id"] == rid]
-        self.assertEqual((run()["closed"], closed()), ([rid], [None]))   # would close, wrote nothing
+        advice = lambda: [r.get("reflect_proposal") for r in self.payloads() if r["id"] == rid]
+        res = run()
+        self.assertEqual((len(res["proposals"]), res["closed"], closed(), advice()), (1, [], [None], [None]))   # a verdict, written nowhere
         res = run("--apply")
-        self.assertEqual((res["dry"], res["closed"], closed()), (False, [rid], [day]))
+        self.assertEqual((res["dry"], len(res["proposals"]), res["closed"], closed()), (False, 1, [], [None]))   # B1: never closes
+        self.assertEqual(advice()[0]["verdict"], "stale")
+
+    def test_nightly_reflect_as_a_free_reader_runs_prints_counts_and_leaves_a_heartbeat(self):   # launchd: no tty, no MEMROVE_READER
+        import importlib.util
+        import io
+        from contextlib import redirect_stdout, redirect_stderr
+        from unittest import mock
+        import memrove_core as core
+        import memrove_v3_heartbeat as hb
+        import memrove_v3_llm as llm
+        day = "2026-10-07"
+        c = core.Core(self.t / "v", self.state)
+        rid = c.ingest({"kind": "decision", "text": "secret store text", "why": "w", "valid_from": day})[0]["id"]
+        c._patch(rid, "test", egress="external_ok")
+        spec = importlib.util.spec_from_file_location("memrove_cli_nightly", ROOT / "scripts/memrove_v3.py")
+        cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli)
+        argv = ["--vault", str(self.t / "v"), "--state", str(self.state), "reflect", "--apply", "--day", day]
+
+        def run(runner):
+            with mock.patch.dict(os.environ, {"MEMROVE_READER": "free"}), mock.patch.object(llm, "disabled", return_value=False), \
+                    mock.patch.object(llm, "RUNNER", runner), redirect_stdout(io.StringIO()) as o, redirect_stderr(io.StringIO()) as e:
+                return cli.main(argv), o.getvalue(), e.getvalue()
+        status = lambda: {r["writer"]: r["status"] for r in hb.check(self.state)}["reflect"]
+        code, out, _ = run(lambda s, p, vault=None: (None, 0.0, "claude-cli-missing"))
+        self.assertEqual((code, status()), (0, "unhealthy"))   # exit 0 but every call failed: doctor must still see it
+        doc = json.loads(self.run_cli("doctor")[1])["writers"]
+        self.assertEqual([(w["writer"], w["status"], "claude-cli-missing" in w["last_error"]["msg"]) for w in doc if w["writer"] == "reflect"], [("reflect", "unhealthy", True)])
+        code, out, _ = run(lambda s, p, vault=None: ('{"duplicates":[],"stale":[]}', 0.0, None))
+        res = json.loads(out)
+        self.assertEqual((code, status(), res["closed"], res["proposals"]), (0, "healthy", 0, 0))
+        self.assertNotIn("secret store text", out)
+        with mock.patch.object(core.Core, "reflect", side_effect=RuntimeError("boom")):
+            self.assertEqual(run(None)[0], 1)
+        self.assertEqual(status(), "unhealthy")   # the pass itself crashed
+        with mock.patch.dict(os.environ, {"MEMROVE_READER": "free", "MEMROVE_INVOKED_BY": "hook"}), mock.patch.object(llm, "RUNNER", lambda s, p, vault=None: ('{"duplicates":[],"stale":[]}', 0.0, None)), \
+                redirect_stdout(io.StringIO()) as o:
+            self.assertEqual(cli.main(argv), 0)
+        self.assertEqual((json.loads(o.getvalue())["stop"], json.loads(o.getvalue())["tokens"], status()), ("disabled", 0, "unhealthy"))   # the model never ran: not a healthy night, and nothing booked
 
     def test_search_json_rejects_what_it_would_ignore(self):
         for extra in (["--since", "2026-01-01"], ["--until", "2026-12-01"], ["--history"]):

@@ -10,7 +10,18 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'template/.claude/scripts'))
 sys.dont_write_bytecode = True
-os.environ['MEMROVE_THREADS'] = '1'  # the legacy thread/card writers are off by default (topic heads); these tests cover them
+from unittest import mock  # noqa: E402
+_THREADS = mock.patch.dict(os.environ, {'MEMROVE_THREADS': '1'})  # the legacy thread/card writers are off by default (topic heads); these tests cover them
+
+
+def setUpModule():   # scoped to this module: set at import, it leaked into every later test module (topic heads, capture)
+    _THREADS.start()
+
+
+def tearDownModule():
+    _THREADS.stop()
+
+
 import memrove_v3_project as P  # noqa: E402
 import memrove_v3_threads as th  # noqa: E402
 from memrove_v3_sync import SyncEngine  # noqa: E402

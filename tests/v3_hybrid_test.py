@@ -299,6 +299,27 @@ class ScoreTransformTest(HybridBase):
         self.assertEqual(hyb.threshold(dict(hyb.DEFAULTS, delta1={'fake-3': 0.07}), 'delta1', 'fake-3'), 0.07)
 
 
+class CascadeNoVectorTest(unittest.TestCase):
+    """D5: one candidate without an L2 vector must not silently fall out of the L2 answer."""
+    def test_missing_l2_vector_keeps_the_l1_answer_and_names_every_reason(self):
+        cfg = dict(hyb.DEFAULTS, tau1={'l1': 0.5}, delta1={'l1': 0.2}, tau2={'l2': 0.5}, delta2={'l2': 0.25}, lex_w=0.0, znorm=False)
+        v = lambda *x: array.array('f', x)
+        top = [{'id': 'new', 's1': 0.9, 'pcover': 1.0, 'cos': 0.9}, {'id': 'old', 's1': 0.7, 'pcover': 1.0, 'cos': 0.7}]
+        n = hyb.l2_rescore(top, v(1.0, 0.0), {'old': v(0.8, 0.6)}, {'new', 'old'}, cfg, 'l2')
+        self.assertEqual(n, 0)  # cascade_l2 reports "no_vectors" and the L1 answer stands
+        self.assertFalse(any('s2' in c for c in top))
+        chosen, why, key = hyb.decide(top, cfg, 'l1')
+        self.assertEqual(([c['id'] for c in chosen], key), (['new', 'old'], 's1'))  # both stand; before the fix the L2 answer was ['old']
+        top2 = [dict(c, s2=0.9) for c in top[:1]] + [dict(top[1])]  # s2 on one candidate only (the rerank head): the other is named, not "selected"
+        self.assertEqual(hyb.decide(top2, cfg, 'l2')[1], {'old': 'no_s2'})
+
+    def test_all_vectors_present_still_scores_every_candidate(self):
+        cfg = dict(hyb.DEFAULTS, lex_w=0.0, znorm=False)
+        v = lambda *x: array.array('f', x)
+        top = [{'id': 'a', 's1': 0.9, 'pcover': 1.0, 'cos': 0.9}, {'id': 'b', 's1': 0.7, 'pcover': 1.0, 'cos': 0.7}]
+        self.assertEqual(hyb.l2_rescore(top, v(1.0, 0.0), {'a': v(1.0, 0.0), 'b': v(0.0, 1.0)}, {'a', 'b'}, cfg, 'l2'), 2)
+
+
 class CascadeTest(HybridBase):
     PROMPT = 'how do we pay the invoice billing'
 
@@ -360,6 +381,15 @@ class CascadeTest(HybridBase):
         with patch.object(emb, 'daemon_call', side_effect=AssertionError('no daemon')):
             self.assertIn('decision', self.recall(self.PROMPT))
         self.assertEqual(self.log()[-1]['counts']['cascade'], 'l1')
+
+
+class KeepLexicalTest(unittest.TestCase):
+    def test_the_bm25_lanes_best_record_keeps_a_record_slot(self):
+        import memrove_v3_chatsearch as cs
+        fused = ["rec:d1", "m1", "rec:d2", "rec:d3", "rec:t", "m2"]   # dense records outrank the exact Turkish record
+        self.assertEqual(cs._cap_records([(i,) for i in cs._keep_lexical(fused, ["rec:t", "m1"])]), [("rec:d1",), ("m1",), ("rec:d2",), ("rec:t",), ("m2",)])
+        self.assertEqual(cs._keep_lexical(["rec:t", "rec:d1"], ["rec:t"]), ["rec:t", "rec:d1"])   # already in: order kept
+        self.assertEqual(cs._keep_lexical(fused, ["m1"]), fused)   # no lexical record: nothing moves
 
 
 if __name__ == '__main__':

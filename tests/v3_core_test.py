@@ -46,7 +46,7 @@ class CoreTest(unittest.TestCase):
         one = db.execute("SELECT * FROM graph_edges").fetchall()
         graph.migrate(db)
         self.assertEqual(one, db.execute("SELECT * FROM graph_edges").fetchall())
-        self.assertEqual(one[0][6:], ("2026-01-02", None, "2026-01-02", "candidate"))  # valid_from, valid_to, recorded_at, status (old edges are candidates)
+        self.assertEqual(one[0][6:], ("2026-01-02", None, "2026-01-02", "candidate", "model", None, None))  # valid_from, valid_to, recorded_at, status (old edges are candidates), origin (read from the prov), score, typed_as
         db.close()
 
     def test_ingest_survives_evidence_mark_failure(self):
@@ -89,7 +89,10 @@ class CoreTest(unittest.TestCase):
         self.c.update(old, {"text": "use sqlite for the store", "why": "w", "valid_from": "2026-06-01"})
         was, now = start.splitlines(keepends=True), f.read_bytes().splitlines(keepends=True)
         self.assertEqual([l for l in was if l not in now], [])   # nothing the owner wrote changed
-        self.assertEqual([l for l in now if l not in was], [b'valid_to: "2026-06-01"\r\n'])   # CRLF kept, only the changed key
+        added = [l for l in now if l not in was]
+        self.assertEqual(len(added), 2)   # CRLF kept, only the changed keys: the close and the time the store learned of it
+        self.assertEqual(added[0], b'valid_to: "2026-06-01"\r\n')
+        self.assertRegex(added[1].decode(), r'^invalid_recorded_at: "\d{4}-\d{2}-\d{2}T[\d:+]+"\r\n$')
         self.assertTrue(f.read_bytes().startswith(b"\xef\xbb\xbf---\r\n# owner comment"))   # BOM, first lines and comment stay
         self.c.sync.sync()   # sync sees no hand edit (the stored hash follows the new bytes) and reads valid_to back
         self.assertEqual(self.c.expand(old)["record"]["valid_to"], "2026-06-01")
@@ -129,8 +132,9 @@ class CoreTest(unittest.TestCase):
     def test_valid_to_survives_store_rebuild(self):   # B2
         old = self.c.ingest({"kind": "decision", "text": "use postgres for the store", "why": "w", "valid_from": "2026-01-01"})[0]["id"]
         new = self.c.update(old, {"text": "use sqlite for the store", "why": "w", "valid_from": "2026-06-01"})["id"]
+        rev = self.c.expand(old)["record"]["revision"]
         self.c.sync.sync()   # the file now carries the close: the hash in the store matches, no hand edit seen
-        self.assertEqual(self.c.expand(old)["record"]["revision"], 1)
+        self.assertEqual(self.c.expand(old)["record"]["revision"], rev)
         drop_store(self.state)
         c2 = core.Core(self.t / "v", self.state)
         c2.sync.sync()
@@ -143,7 +147,12 @@ class CoreTest(unittest.TestCase):
             graph.add_edge(db, "a", "b", "relates", "w", prov)
             db.execute("UPDATE graph_edges SET valid_to='2026-03-01'")
             graph.add_edge(db, "a", "b", "relates", "again", prov)
-            self.assertEqual(db.execute("SELECT valid_to, why FROM graph_edges").fetchall(), [("2026-03-01", "again")])
+            self.assertEqual(db.execute("SELECT valid_to, why FROM graph_edges").fetchall(), [(None, "again")])   # an owner or agent write reopens a closed edge (the audit: otherwise it is invisible)
+            model = graph.provenance("job:j5", "model", model="haiku", job="j5")
+            graph.add_edge(db, "x", "y", "relates", "w", model)
+            db.execute("UPDATE graph_edges SET valid_to='2026-03-01' WHERE src='x'")
+            graph.add_edge(db, "x", "y", "relates", "again", model)
+            self.assertEqual(db.execute("SELECT valid_to, why FROM graph_edges WHERE src='x'").fetchall(), [("2026-03-01", "again")])   # a model write keeps the closed interval
 
     def test_edge_refresh_keeps_status(self):
         prov = graph.provenance("user", "user")
@@ -320,7 +329,23 @@ class ReflectTest(unittest.TestCase):
         (self.state / "reflect-usage.json").unlink(missing_ok=True)
         self.assertEqual(self.c.reflect(kind="dream", day=self.DAY)["merged"], [])   # a closed or unverified record is not a merge input
         self.answer = {"duplicates": [{"ids": [a, b], "text": "the store is sqlite"}]}
-        self.assertEqual(len(self.c.reflect(kind="dream", day=self.DAY)["merged"]), 1)
+        res = self.c.reflect(kind="dream", day=self.DAY)   # both passes agree on a pair of the agent's records: B1, a proposal and advice, no merge
+        self.assertEqual((res["merged"], [p["ids"] for p in res["proposals"]]), ([], [[a, b]]))
+        self.assertEqual((self.get(a)["reflect_proposal"]["with"], self.get(b)["reflect_proposal"]["with"]), (b, a))
+        self.assertEqual([self.get(i).get("valid_to") for i in (a, b)], [None, None])
+        self.assertEqual(set(self.get(a)["reflect_proposal"]), {"day", "verdict", "with"})   # ids only: no merged text on the record
+        rev = self.get(a)["revision"]
+        (self.state / "reflect-usage.json").unlink(missing_ok=True)
+        self.c.reflect(kind="dream", day="2026-10-09")   # the same verdict a night later: no rewrite, the first day stays
+        self.assertEqual((self.get(a)["revision"], self.get(a)["reflect_proposal"]["day"]), (rev, self.DAY))
+
+    def test_a_hard_forget_of_the_partner_leaves_no_text_in_the_advice(self):
+        a, b = self.rec("pay the supplier on friday"), self.rec("the supplier is Zed Corp and the amount is 40k")
+        self.answer = {"duplicates": [{"ids": [a, b], "text": "pay supplier Zed Corp 40k on friday"}]}
+        self.c.reflect(kind="dream", day=self.DAY)
+        self.assertIn("with", self.get(a)["reflect_proposal"])
+        self.c.forget(b)
+        self.assertNotIn("Zed Corp", json.dumps(self.get(a)))
 
     def test_token_use_accumulates_and_persists_per_local_day(self):
         self.rec("use sqlite for the store")
@@ -333,6 +358,14 @@ class ReflectTest(unittest.TestCase):
         other = self.c.reflect(kind="dream", day="2026-10-06", cap_tokens=cap)   # another data day, the same local day: same bucket
         self.assertNotEqual(other.get("stop"), None)
 
+    def test_an_unreadable_usage_file_stops_the_reflect_pass_and_is_not_reset(self):
+        self.rec("use sqlite for the store")
+        (self.state / "reflect-usage.json").write_text("{torn", encoding="utf-8")
+        res = self.c.reflect(kind="dream", day=self.DAY)
+        self.assertEqual((res["calls"], res["stop"]), (0, "usage-unreadable"))
+        self.assertIn("reflect-usage.json", res["errors"][0])
+        self.assertEqual((self.state / "reflect-usage.json").read_text(), "{torn")
+
     def test_malformed_answer_skips_the_batch(self):
         ok = self.rec("always deploy on fridays")
         for bad in ({"duplicates": [{"ids": [["a"], ["b"]]}]}, {"stale": [{"id": ok, "by": [1]}]}, ["x"]):
@@ -341,6 +374,22 @@ class ReflectTest(unittest.TestCase):
             self.assertEqual((res["marked"], res["merged"], res["closed"]), ([], [], []))
             self.assertTrue(res["errors"])
             (self.state / "reflect-usage.json").unlink(missing_ok=True)
+
+    def test_real_empty_answer_is_an_answer(self):   # reply of a live Haiku call on 2026-12-13 (docs/evidence/2026-12-13-nightly-reflect.md)
+        self.rec("always deploy on fridays")
+        self.answer = {"duplicates": [], "stale": []}
+        res = self.c.reflect(kind="dream", day=self.DAY)
+        self.assertEqual((res["errors"], res["answers"], res["stop"]), ([], 2, None))
+
+    def test_model_call_that_never_started_stops_the_run_and_costs_no_tokens(self):   # live: 6 x claude-cli-missing booked 264376 tokens as "malformed or no answer"
+        self.rec("always deploy on fridays")
+        for err in ("claude-cli-missing", "claude-exit-1: Not logged in · Please run /login"):   # the second: `env -i` run of 2026-12-13, USER unset
+            (self.state / "reflect-usage.json").unlink(missing_ok=True)
+            with mock.patch.object(llm, "RUNNER", lambda system, payload, vault=None, e=err: (None, 0.0, e)):
+                res = self.c.reflect(kind="dream", day=self.DAY)
+            self.assertEqual((res["stop"], res["calls"], res["tokens"]), (err, 1, 0))
+            self.assertIn(err[:30], res["errors"][0])
+            self.assertEqual(json.loads((self.state / "reflect-usage.json").read_text())["tokens"], 0)
 
     def test_one_pass_alone_only_proposes(self):
         bad = self.rec("always deploy on fridays")
@@ -367,7 +416,7 @@ class ReflectTest(unittest.TestCase):
         self.assertIn(long, [m["text"] for m in seen[0][1]["MESSAGES"]])   # no cut
         ids = lambda k: [r["id"] for r in seen[k][1]["RECORDS"]]
         self.assertEqual(ids(0), ids(1)[::-1])   # pass B sees the other order
-        self.assertEqual(len(res["merged"]), 1)
+        self.assertEqual((res["merged"], len(res["proposals"])), ([], 1))
         self.assertEqual(res["agree"]["duplicates"], {"AB": [1, 0, 0], "AC": [0, 1, 0], "BC": [0, 1, 0]})
         self.assertEqual(len(res["branches"]), 1)
         self.rec("never deploy on sundays")   # the first two were merged away
@@ -393,7 +442,7 @@ class ReflectTest(unittest.TestCase):
         mem = mock.Mock()
         mem.view.parts = [(1, 0), (1, 1)]
         mem.tree.line = lambda l, i: f"{i << l}+{1 << l}|" + "word " * 80
-        (self.state / "reflect-settled.json").write_text(json.dumps({"blocks": [0]}))
+        (self.state / "reflect-settled.json").write_text(json.dumps({"blocks": [0], "open": [], "upto": chatlog.count(self.state) - 1}))
         lines = tree.map_lines(self.state, mem)
         self.assertEqual([len(x) < 120 for x in lines], [True, True])   # parts 0..3 sit in block 0
         self.assertIn("zoom 0 2", lines[0])
@@ -405,21 +454,52 @@ class ReflectTest(unittest.TestCase):
         res = self.c.reflect(kind="settle", day="2030-01-01")
         self.assertEqual((0 in res["pinned"], 0 in res["blocks"]), (True, False))   # an open linked record keeps the branch in the map
 
-    def test_stale_close_is_dated_by_the_message_not_the_range_end(self):
+    def test_message_landing_in_a_settled_block_is_not_stubbed(self):   # F3: the newest message of the block current at settle time showed as a 48 character stub
+        import memrove_v3_chattree as tree
+        import memrove_v3_reflect as dream
+        mem = mock.Mock()
+        mem.view.parts = [(0, 0)]
+        mem.tree.line = lambda l, i: f"{i}|" + "word " * 80
+        self.assertIn(0, dream.settle(self.c, "2030-01-01", 3)["blocks"])
+        self.assertLess(len(tree.map_lines(self.state, mem)[0]), 120)
+        new = chatlog.append(self.state, [{"kind": "user", "text": "today's decision", "date": "2030-01-02T09:00:00+00:00", "src": "claude"}])[0]["i"]
+        mem.view.parts = [(0, new)]
+        self.assertGreater(len(tree.map_lines(self.state, mem)[0]), 120)   # the block holds an id above the snapshot's: full line until the next settle
+        self.assertEqual(dream.settled_blocks(self.state), set())
+
+    def test_record_opened_after_settle_un_settles_the_map(self):   # D10: the snapshot used to keep the 48 character stub over an open record
+        import memrove_v3_chattree as tree
+        import memrove_v3_reflect as dream
+        mem = mock.Mock()
+        mem.view.parts = [(1, 0)]
+        mem.tree.line = lambda l, i: f"{i << l}+{1 << l}|" + "word " * 80
+        self.assertIn(0, dream.settle(self.c, "2030-01-01", 3)["blocks"])
+        self.assertLess(len(tree.map_lines(self.state, mem)[0]), 120)
+        rid = self.rec("we use sqlite for the store from now on")
+        self.assertGreater(len(tree.map_lines(self.state, mem)[0]), 120)   # the open record is not hidden behind a stub
+        dream.settle(self.c, "2030-01-01", 3)
+        self.assertGreater(len(tree.map_lines(self.state, mem)[0]), 120)   # a fresh settle pins the block: still the full line
+        self.c._patch(rid, "test", valid_to="2026-10-08")   # closing never un-settles; a fresh settle frees the block again
+        dream.settle(self.c, "2030-01-01", 3)
+        self.assertLess(len(tree.map_lines(self.state, mem)[0]), 120)
+
+    def test_stale_verdict_is_dated_by_the_message_not_the_range_end_and_closes_nothing(self):
         rid = self.rec("we plan on postgres for the store")
         mid = chatlog.append(self.state, [{"kind": "user", "text": "forget postgres, sqlite for the store", "date": "2026-10-08T09:00:00+00:00", "src": "claude"}])[0]["i"]
         self.answer = {"stale": [{"id": rid, "by": mid, "quote": "forget postgres, sqlite for the store"}]}
         res = self.c.reflect(kind="dream", day=self.DAY, until="2026-10-09")
-        self.assertEqual(res["closed"], [rid])
-        self.assertEqual(self.get(rid)["valid_to"], "2026-10-08")
+        self.assertEqual((res["closed"], [p["id"] for p in res["proposals"]]), ([], [rid]))
+        self.assertNotIn("valid_to", self.get(rid))   # B1: the verdict is advice, the record stays live
+        self.assertEqual((self.get(rid)["status"], self.get(rid)["reflect_proposal"]["day"]), ("active", "2026-10-08"))
 
     def test_dry_run_changes_nothing(self):
         bad, other = self.rec("always deploy on fridays"), self.rec("never deploy on mondays")
         self.answer = {"duplicates": [{"ids": [bad, other], "text": "deploy rules"}]}
         before = self.get(bad)   # ingest already marked it (write-time evidence); a dry run must leave it as it was
         res = self.c.reflect(kind="dream", day=self.DAY, dry=True)
-        self.assertEqual(res["merged"], [{"ids": [bad, other], "id": None}])
+        self.assertEqual((res["merged"], [p["ids"] for p in res["proposals"]]), ([], [[bad, other]]))
         self.assertEqual(self.get(bad), before)
+        self.assertFalse((self.state / "reflect-proposals.jsonl").exists())
 
     def test_stale_needs_a_real_contradiction(self):
         old = self.rec("use postgres for the store", day="2026-09-01")
@@ -427,7 +507,8 @@ class ReflectTest(unittest.TestCase):
         for quote in ("we never said this at all", "from now on", "sqlite for the store"):   # not in the message | no word shared with the record | real
             self.answer = {"stale": [{"id": old, "by": self.msgs[0], "quote": quote}]}
             res = self.c.reflect(kind="dream", day=self.DAY)
-            self.assertEqual(res["closed"], [old] if quote == "sqlite for the store" else [])
+            self.assertEqual([p["id"] for p in res["proposals"]], [old] if quote == "sqlite for the store" else [])
+            self.assertEqual(("reflect_proposal" in self.get(old), "valid_to" in self.get(old)), (quote == "sqlite for the store", False))
             (self.state / "reflect-usage.json").unlink(missing_ok=True)
 
     def test_marks_survive_rebuild_and_sync_keeps_store_state(self):
@@ -461,7 +542,7 @@ class ReflectTest(unittest.TestCase):
         self.assertFalse(rules._live(self.get(bad)))
         self.assertTrue(rules._live(self.get(ok)))
 
-    def test_duplicates_merge_stale_closes_nothing_deleted(self):
+    def test_duplicates_and_stale_verdicts_close_and_merge_nothing(self):
         a, b = self.rec("the store is sqlite", day="2026-10-01"), self.rec("we use sqlite for the store")
         old = self.rec("use postgres for the store", day="2026-09-01")
         keep = self.rec("prefer tabs", day="2026-09-02")
@@ -471,14 +552,15 @@ class ReflectTest(unittest.TestCase):
                        "stale": [{"id": old, "by": self.msgs[0], "quote": "sqlite for the store", "why": "replaced"},
                                  {"id": keep, "by": self.msgs[1], "quote": "ok, sqlite then prefer tabs"}]}  # msgs[1] is an agent message: refused
         res = self.c.reflect(kind="dream", day=self.DAY)
-        self.assertEqual(len(res["merged"]), 1)
-        self.assertEqual(res["closed"], [old])
+        self.assertEqual((res["merged"], res["closed"]), ([], []))
+        self.assertEqual({(p["verdict"], p["id"]) for p in res["proposals"]}, {("duplicates", a), ("stale", old)})   # keep: the agent message could not make a verdict
         with self.c.store._connect() as db:
-            self.assertEqual(db.execute("SELECT count(*) FROM records").fetchone()[0], before + 1)   # the merged record is new; nothing was removed
-        self.assertEqual(self.get(a)["valid_to"], self.DAY)
-        self.assertEqual(self.get(b)["valid_to"], self.DAY)
-        self.assertEqual(self.get(old)["valid_to"], self.DAY)
-        self.assertEqual({i for i, _ in self.c.as_of("2026-10-08")}, {res["merged"][0]["id"], keep})   # keep: the agent message could not close it
+            self.assertEqual(db.execute("SELECT count(*) FROM records").fetchone()[0], before)   # no merged record, nothing removed
+        for i in (a, b, old, keep):
+            self.assertNotIn("valid_to", self.get(i))
+            self.assertEqual(self.get(i)["status"], "active")
+        self.assertEqual((self.get(a)["reflect_proposal"]["with"], self.get(old)["reflect_proposal"]["verdict"]), (b, "stale"))
+        self.assertEqual({i for i, _ in self.c.as_of("2026-10-08")}, {a, b, old, keep})
         self.assertEqual(self.get(old)["text"].strip(), "use postgres for the store")
 
     def test_token_cap_stops_and_egress_gate(self):

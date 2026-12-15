@@ -1,6 +1,7 @@
 """Harness papercuts: small frictions (failed or retried tool call, misleading error, setup step) collected without model discipline.
 Sources: deterministic scan of a session transcript and its subagents/*.jsonl, plus the J2 `papercuts` list (higher rank weight).
 Store-only records (no per-record vault file), one per (project, signature); a recurrence in a new session bumps count. Projected to memrove/papercuts/<project|harness>.md."""
+from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
@@ -110,8 +111,8 @@ def record(engine, project, sid, day, tool, excerpt, source, retry=False, harnes
                        rank_weight=max(old.get("rank_weight", 1.0), WEIGHT[source]), retried=bool(old.get("retried") or retry), revision=old["revision"] + 1)
             if tp:
                 rec["derived_from"] = with_transcript(old, tp)
-            if rec == old:
-                return False
+            if {k: v for k, v in rec.items() if k != "revision"} == {k: v for k, v in old.items() if k != "revision"}:
+                return False  # nothing changed: no revision bump, no event
             db.execute("UPDATE records SET payload=? WHERE id=?", (_dump(rec), rid))
             db.execute("INSERT INTO events(event_type,record_id,revision,record) VALUES ('update',?,?,?)", (rid, rec["revision"], _dump(rec)))
             return True
@@ -123,6 +124,7 @@ def record(engine, project, sid, day, tool, excerpt, source, retry=False, harnes
                "rank_weight": WEIGHT[source], "count": 1, "occ": {sid: n}, "seen_sessions": [sid], "last_seen": day, "derived_from": with_transcript({}, tp)}
         if not harness:
             rec["project"] = project
+        rec["first_seen"] = datetime.now(timezone.utc).isoformat(timespec="seconds")  # write once
         db.execute("INSERT INTO records VALUES (?,?)", (rid, _dump(rec)))
         db.execute("INSERT INTO events(event_type,record_id,revision,record) VALUES ('ingest',?,?,?)", (rid, 1, _dump(rec)))
     return True

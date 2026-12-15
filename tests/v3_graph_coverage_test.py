@@ -40,10 +40,16 @@ class CoverageTest(unittest.TestCase):
         old, llm.RUNNER = llm.RUNNER, fake
         self.addCleanup(setattr, llm, 'RUNNER', old)
 
-    def test_remember_queues_the_record(self):
+    def test_remember_queues_the_record_only_when_the_relates_linker_is_on(self):
         env = dict(os.environ, MEMROVE_NO_LLM='1')  # no worker is spawned; the queue line is the contract
         out = subprocess.run([sys.executable, str(ROOT / 'scripts/memrove_v3.py'), '--vault', str(self.vault), '--state', str(self.state), 'remember',
                               'Queue me for linking at write time', '--kind', 'decision', '--project', 'p', '--cwd', self.tmp.name],
+                             capture_output=True, text=True, env=env, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(G.pending(self.state), [])  # the linker is off by default (topic spine): nothing is queued
+        (self.state / 'llm-config.json').write_text('{"graph_relates": true}', encoding='utf-8')
+        out = subprocess.run([sys.executable, str(ROOT / 'scripts/memrove_v3.py'), '--vault', str(self.vault), '--state', str(self.state), 'remember',
+                              'Queue me too, linker on', '--kind', 'decision', '--project', 'p', '--cwd', self.tmp.name],
                              capture_output=True, text=True, env=env, timeout=60)
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn(out.stdout.strip().splitlines()[0], G.pending(self.state))

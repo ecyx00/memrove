@@ -4,6 +4,7 @@ Storage: state/chatlog/imports.db (x table + fts), searched together with the ch
 `memrove zoom x-...`. A new source is one memrove_v3_reader_<name>.py with NAME, files(home), read(path)."""
 import hashlib
 import importlib
+import json
 import re
 import sqlite3
 import time
@@ -44,12 +45,13 @@ def _project(cwd, state):
     return resolve(cwd, state)[0] or "unknown"
 
 
-def run(state, home, only=None, full=False, dry_run=False):
-    """-> {source: {"read", "skipped", "added"}}. Lean (default): user turns and final agent answers; full adds the narration."""
+def run(state, home, only=None, full=False, dry_run=False, touched=None):
+    """-> {source: {"read", "skipped", "added"}}. Lean (default): user turns and final agent answers; full adds the narration. `touched` (a set) collects the "src:session" key of every session that got a message."""
     import memrove_v3_chatsearch as cs
     seen = chatlog._seen(chatlog.root(state))
+    erased = chatlog.hidden(state, "imports")   # hidden.json is the mark of an erase: a row the owner erased is not read in again
     db = None if dry_run else _db(state)
-    out = {}
+    fresh, out = [], {}   # (id, rowid) of the rows this run inserted
     try:
         for name, rd in readers().items():
             if only and name != only:
@@ -68,6 +70,9 @@ def run(state, home, only=None, full=False, dry_run=False):
                     text = chatlog.redact(m["text"], state)[0]
                     ms = m.get("session", sid)   # a reader whose file holds many sessions names each message's session and cwd
                     xid = make_id(name, ms, m["kind"], m["ts"], m["text"])
+                    if xid in erased:
+                        st["skipped"] += 1
+                        continue
                     if dry_run:
                         st["added"] += 1
                         continue
@@ -75,8 +80,19 @@ def run(state, home, only=None, full=False, dry_run=False):
                                      (xid, name, ms, m["project"] if "project" in m else _project(m.get("cwd"), state), m["ts"].isoformat(timespec="seconds"), m["kind"], text))
                     if cur.rowcount == 1:
                         db.execute("INSERT INTO xfts(rowid, folded) VALUES (?,?)", (cur.lastrowid, cs.index_text(text)))
+                        fresh.append((xid, cur.lastrowid))
                         st["added"] += 1
+                        if touched is not None:
+                            touched.add(f"{name}:{ms}")
+            st.update(getattr(rd, "COUNTS", {}))   # a reader that drops conversations reports how many, per class
         if db:
+            late = chatlog.hidden(state, "imports")   # an erase that landed during this run: what it hid must not stay in the rows this run inserted after (or before) it deleted
+            if any(xid in late for xid, _ in fresh):
+                db.execute("PRAGMA secure_delete=ON")
+            for xid, rowid in fresh:
+                if xid in late:
+                    db.execute("DELETE FROM xfts WHERE rowid=?", (rowid,))
+                    db.execute("DELETE FROM x WHERE id=?", (xid,))
             db.commit()
     finally:
         if db:
@@ -84,14 +100,60 @@ def run(state, home, only=None, full=False, dry_run=False):
     return out
 
 
-def scored(state, q, since, until, top, cand=200, prefix=0.6):
-    """-> [(bm25 or None, (id, date, kind, text))] for chatsearch._scored; q = terms(query) or None."""
+def erase(state, ids):
+    """Delete imported messages for good: their rows and FTS entries (freed pages zeroed, FTS segments merged). The ids must be hidden first (chatlog.hide): that mark makes a re-import skip them
+    and derived copies go with hide. -> rows deleted."""
+    ids = list(ids)
+    if not set(ids) <= chatlog.hidden(state, "imports"):
+        raise ValueError("hide the messages first (chatlog.hide): the hidden mark keeps a re-import from bringing them back")
+    n = 0
+    db = _db(state)
+    try:
+        db.execute("PRAGMA secure_delete=ON")
+        for k in range(0, len(ids), 500):
+            part = ids[k:k + 500]
+            q = ",".join("?" * len(part))
+            db.execute(f"DELETE FROM xfts WHERE rowid IN (SELECT rowid FROM x WHERE id IN ({q}))", part)
+            n += db.execute(f"DELETE FROM x WHERE id IN ({q})", part).rowcount
+        db.commit()
+        db.execute("INSERT INTO xfts(xfts) VALUES('optimize')")   # deleted rows' terms stay in old FTS segments until merged
+        db.commit()
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        db.close()
+    return n
+
+
+def rows(state, ids=None, kind=None, busy=None):
+    """-> [(id, date, kind, text)] of imported messages, read-only; hard-forgotten ones never come back. ids: only those; kind: only that kind ('user')."""
+    path = chatlog.root(state) / "imports.db"
+    skip = chatlog.hidden(state, "imports")
+    ids = None if ids is None else [i for i in ids if i not in skip]
+    if not path.exists() or ids == []:
+        return []
+    import memrove_v3_chatsearch as cs
+    where, args = [], []
+    if ids is not None:
+        where.append(f"id IN ({','.join('?' * len(ids))})")
+        args += ids
+    if kind:
+        where.append("kind = ?")
+        args.append(kind)
+    db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=cs.BUSY if busy is None else busy)
+    try:
+        return [r for r in db.execute(f"SELECT id, date, kind, text FROM x WHERE {' AND '.join(where) or '1'}", args) if r[0] not in skip]
+    finally:
+        db.close()
+
+
+def scored(state, q, since, until, top, cand=200, prefix=0.6, source=None, kind=None, busy=None):
+    """-> [(bm25 or None, (id, date, kind, text))] for chatsearch._scored; q = terms(query) or None. kind: only that kind (subagent recall wants 'user')."""
     path = chatlog.root(state) / "imports.db"
     if not path.exists():
         return []
     import memrove_v3_chatsearch as cs
     skip = chatlog.hidden(state, "imports")  # hard-forgotten by the owner
-    db = sqlite3.connect(path, timeout=cs.BUSY)   # lane_text lowers BUSY: a locked imports.db must not stall the hook
+    db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=cs.BUSY if busy is None else busy)   # busy: a hook caller passes its own short wait (lane_text lowers BUSY; subrecall passes 1 s)
     try:
         where, args = [], []
         if q:
@@ -104,6 +166,12 @@ def scored(state, q, since, until, top, cand=200, prefix=0.6):
         if until:
             where.append("substr(x.date, 1, ?) <= ?")
             args += [len(until), until]
+        if source:
+            where.append("x.src = ?")
+            args.append(source)
+        if kind:
+            where.append("x.kind = ?")
+            args.append(kind)
         w = " AND ".join(where) or "1"
         if q:
             best = {}
@@ -115,6 +183,66 @@ def scored(state, q, since, until, top, cand=200, prefix=0.6):
             return [p for p in sorted(best.values(), key=lambda p: p[0]) if p[1][0] not in skip][:top]
         rows = db.execute(f"SELECT id, date, kind, text FROM x WHERE {w} ORDER BY date DESC, id DESC LIMIT ?", (*args, top + len(skip))).fetchall()
         return [(None, r) for r in rows if r[0] not in skip][:top]
+    finally:
+        db.close()
+
+
+def sessions(state):
+    """-> set of the session ids in imports.db. DISTINCT scans the whole 110 MB table (0.4-1.3 s on a recall hook, measured 2026-11-23), so the answer is kept in
+    state/imports-sessions.json, valid while imports.db and its wal keep their size and mtime."""
+    path = chatlog.root(state) / "imports.db"
+    if not path.exists():
+        return set()
+    stamp = [[s.st_mtime_ns, s.st_size] for s in (p.stat() for p in (path, path.with_name("imports.db-wal")) if p.exists())]
+    cache = Path(state) / "imports-sessions.json"
+    try:
+        c = json.loads(cache.read_text(encoding="utf-8"))
+        if c["stamp"] == stamp:
+            return set(c["sessions"])
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=30)
+    try:
+        found = {r[0] for r in db.execute("SELECT DISTINCT session FROM x")}
+    finally:
+        db.close()
+    try:
+        chatlog.write_json(cache, {"stamp": stamp, "sessions": sorted(found, key=str)})
+    except OSError:
+        pass
+    return found
+
+
+def matched(state, expr, since=None, until=None, source=None):
+    """-> {source: count(distinct session)} over every imported message matching the FTS expression `expr` (no candidate cap)."""
+    path = chatlog.root(state) / "imports.db"
+    if not path.exists():
+        return {}
+    skip = sorted(chatlog.hidden(state, "imports"))
+    where, args = ["xfts MATCH ?"], [expr]
+    for sql, val in (("x.date >= ?", since), ("substr(x.date, 1, ?) <= ?", until), ("x.src = ?", source)):
+        if val:
+            where.append(sql)
+            args += [len(val), val] if "substr" in sql else [val]
+    if skip:
+        where.append(f"x.id NOT IN ({','.join('?' * len(skip))})")
+        args += skip
+    db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=30)
+    try:
+        return dict(db.execute(f"SELECT x.src, count(DISTINCT x.session) FROM xfts JOIN x ON x.rowid = xfts.rowid WHERE {' AND '.join(where)} GROUP BY x.src", args))
+    finally:
+        db.close()
+
+
+def info(state, ids):
+    """-> {id: (source, session)} for the imported message ids."""
+    path = chatlog.root(state) / "imports.db"
+    ids = [i for i in ids if str(i).startswith(OPEN)]
+    if not ids or not path.exists():
+        return {}
+    db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=30)
+    try:
+        return {i: (src, ses) for i, src, ses in db.execute(f"SELECT id, src, session FROM x WHERE id IN ({','.join('?' * len(ids))})", ids)}
     finally:
         db.close()
 
@@ -191,9 +319,12 @@ def extract(engine, vault, state, max_cost=1.0, link=True):
                         if st.get("reason", "failed") != "failed":
                             out["stopped"] = st["reason"]
                             break
-                        out["failed"] = out.get("failed", 0) + 1   # one window the model could not answer: skip it (marked done), keep going
+                        if not llm.queue.verdict(st.get("err")):   # auth, rate limit, timeout: says nothing about this text; leave it j2 = 0 for the next run
+                            out["stopped"] = "failed"
+                            break
+                        out["failed"] = out.get("failed", 0) + 1   # one window the model answered unusably or refused: skip it (marked done), keep going
                         streak += 1
-                        if streak >= 3:   # three in a row is an outage, not a poison window: stop and leave the rest j2 = 0
+                        if streak >= 3:   # three verdicts in a row: something is wrong with the prompt or model, not the text: stop and leave the rest j2 = 0
                             out["stopped"] = "failed"
                             break
                         db.executemany("UPDATE x SET j2 = 1 WHERE id = ?", [(i,) for i in ids])
